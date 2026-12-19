@@ -1,0 +1,12 @@
+.git/
+.aws-sam/
+node_modules/
+web/
+tests/
+docs/
+coverage/
+dist/
+docker-compose.yml
+README.md
+RELATED_WORK_LINKS.md
+LICENSE
