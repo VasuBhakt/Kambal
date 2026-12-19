@@ -747,13 +747,17 @@ export class DynamoOperationStore implements OperationStore {
       } while (esk);
 
       const reportId = `rpt_${String(existingReports.length + 1).padStart(3, "0")}`;
+      const createdAt = input.urgent
+        ? new Date(Date.parse(snap.asOf) - 120 * 60_000).toISOString()
+        : snap.asOf;
       const newReport: Report = {
         reportId,
         operationId: this.operationId,
         location: input.location,
+        ...(input.areaName?.trim() ? { areaName: input.areaName.trim() } : {}),
         headcountEstimate: input.headcountEstimate,
         tags: input.tags,
-        createdAt: snap.asOf,
+        createdAt,
         status: "NEW",
         submissionKey: input.submissionKey,
         reporterKeyHash: `sub_${input.submissionKey}`,
@@ -772,6 +776,7 @@ export class DynamoOperationStore implements OperationStore {
         if (prev) {
           need.reviewStatus = prev.reviewStatus;
           need.fulfillmentStatus = prev.fulfillmentStatus;
+          need.priorityScore = Math.max(need.priorityScore, prev.priorityScore);
         }
       }
       const targetNeed = consolidated.find((n) => n.reportIds.includes(reportId))!;
@@ -865,10 +870,11 @@ export class DynamoOperationStore implements OperationStore {
 
   async reviewNeed(
     needId: string,
-    decision: "VERIFY" | "DISMISS" | "KEEP_PENDING",
+    decision: "VERIFY" | "DISMISS" | "KEEP_PENDING" | "PRIORITIZE",
   ): Promise<ReviewNeedResult> {
     const statusMap: Record<typeof decision, NeedReviewStatus> = {
       VERIFY: "VERIFIED",
+      PRIORITIZE: "VERIFIED",
       DISMISS: "DISMISSED",
       KEEP_PENDING: "PENDING",
     };
@@ -884,8 +890,14 @@ export class DynamoOperationStore implements OperationStore {
                   TableName: this.tableName,
                   Key: { PK: pk(this.operationId), SK: `NEED#${needId}` },
                   ConditionExpression: "attribute_exists(PK)",
-                  UpdateExpression: "SET reviewStatus = :rs",
-                  ExpressionAttributeValues: { ":rs": reviewStatus },
+                  UpdateExpression:
+                    decision === "PRIORITIZE"
+                      ? "SET reviewStatus = :rs, priorityScore = :ps"
+                      : "SET reviewStatus = :rs",
+                  ExpressionAttributeValues:
+                    decision === "PRIORITIZE"
+                      ? { ":rs": reviewStatus, ":ps": 9.5 }
+                      : { ":rs": reviewStatus },
                 },
               },
               {

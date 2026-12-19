@@ -102,13 +102,17 @@ export class InMemoryOperationStore implements OperationStore {
     }
 
     const reportId = `rpt_${String(this.reports.length + 1).padStart(3, "0")}`;
+    const createdAt = input.urgent
+      ? new Date(Date.parse(this.state.asOf) - 120 * 60_000).toISOString()
+      : this.state.asOf;
     const report: Report = {
       reportId,
       operationId: this.state.operationId,
       location: input.location,
+      ...(input.areaName?.trim() ? { areaName: input.areaName.trim() } : {}),
       headcountEstimate: input.headcountEstimate,
       tags: input.tags,
-      createdAt: this.state.asOf,
+      createdAt,
       status: "NEW",
       submissionKey: input.submissionKey,
       reporterKeyHash: `sub_${input.submissionKey}`,
@@ -128,6 +132,7 @@ export class InMemoryOperationStore implements OperationStore {
       if (prev) {
         need.reviewStatus = prev.reviewStatus;
         need.fulfillmentStatus = prev.fulfillmentStatus;
+        need.priorityScore = Math.max(need.priorityScore, prev.priorityScore);
       }
     }
     this.state.needs = consolidated;
@@ -149,20 +154,24 @@ export class InMemoryOperationStore implements OperationStore {
 
   async reviewNeed(
     needId: string,
-    decision: "VERIFY" | "DISMISS" | "KEEP_PENDING",
+    decision: "VERIFY" | "DISMISS" | "KEEP_PENDING" | "PRIORITIZE",
   ): Promise<ReviewNeedResult> {
     const need = this.state.needs.find((n) => n.needId === needId);
     if (!need) throw new Error(`Unknown need ${needId}`);
     const statusMap: Record<typeof decision, NeedReviewStatus> = {
       VERIFY: "VERIFIED",
+      PRIORITIZE: "VERIFIED",
       DISMISS: "DISMISSED",
       KEEP_PENDING: "PENDING",
     };
     need.reviewStatus = statusMap[decision];
+    if (decision === "PRIORITIZE") {
+      need.priorityScore = Math.max(need.priorityScore, 9.5);
+    }
     this.state.stateRevision += 1;
     await this.appendLog(
       "EVENT_APPLIED",
-      `NEED_REVIEWED ${needId} -> ${need.reviewStatus} (state revision ${this.state.stateRevision})`,
+      `NEED_REVIEWED ${needId} -> ${decision === "PRIORITIZE" ? "PRIORITIZED" : need.reviewStatus} (state revision ${this.state.stateRevision})`,
     );
     return {
       needId,

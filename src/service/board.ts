@@ -1,3 +1,4 @@
+import { distanceMeters } from "../domain/geo.js";
 import { calculatePriority, DEFAULT_PRIORITY_CONFIG } from "../domain/priority.js";
 import type {
   Depot,
@@ -35,12 +36,34 @@ const hotspotByReport = new Map<string, string>();
   }
 }
 
-export function resolveNeedLabel(need: Pick<Need, "needId" | "reportIds" | "location">): string {
+const KOLKATA_LANDMARKS: Array<{ name: string; lat: number; lng: number }> = [
+  ...HOTSPOTS.map((h) => ({ name: h.name, lat: h.lat, lng: h.lng })),
+  { name: "Kalighat", lat: 22.5204, lng: 88.3422 },
+  { name: "Ballygunge", lat: 22.528, lng: 88.3659 },
+  { name: "Park Circus", lat: 22.5431, lng: 88.3657 },
+  { name: "College Street", lat: 22.5765, lng: 88.3637 },
+  { name: "Jadavpur", lat: 22.4989, lng: 88.3714 },
+  { name: "Salt Lake", lat: 22.5867, lng: 88.4171 },
+  { name: "Behala", lat: 22.5015, lng: 88.3186 },
+];
+
+export function resolveNeedLabel(
+  need: Pick<Need, "needId" | "areaName" | "reportIds" | "location">,
+): string {
+  if (need.areaName?.trim()) return need.areaName.trim();
   for (const rid of need.reportIds) {
     const known = hotspotByReport.get(rid);
     if (known) return known;
   }
-  return `Report (${need.location.lat.toFixed(4)}, ${need.location.lng.toFixed(4)})`;
+  let nearest: { name: string; dist: number } | null = null;
+  for (const lm of KOLKATA_LANDMARKS) {
+    const dist = distanceMeters(need.location, lm);
+    if (!nearest || dist < nearest.dist) nearest = { name: lm.name, dist };
+  }
+  if (nearest && nearest.dist <= 2500) {
+    return nearest.dist <= 300 ? nearest.name : `Near ${nearest.name}`;
+  }
+  return `Zone (${need.location.lat.toFixed(3)}, ${need.location.lng.toFixed(3)})`;
 }
 
 export interface BoardNeed extends Need {
@@ -356,8 +379,10 @@ export async function routeApiRequest(
     const result = await handle.store.submitReport({
       submissionKey,
       location: { lat: loc.lat, lng: loc.lng },
+      areaName: typeof body.areaName === "string" ? body.areaName : undefined,
       headcountEstimate: Math.round(headcount),
       tags,
+      urgent: body.urgent === true,
     });
 
     let replanOutcome = null;
@@ -383,11 +408,16 @@ export async function routeApiRequest(
 
     const needId = decodeURIComponent(sub[1]!);
     const decision = body.decision;
-    if (decision !== "VERIFY" && decision !== "DISMISS" && decision !== "KEEP_PENDING") {
+    if (
+      decision !== "VERIFY" &&
+      decision !== "DISMISS" &&
+      decision !== "KEEP_PENDING" &&
+      decision !== "PRIORITIZE"
+    ) {
       return apiError(
         400,
         "INVALID_REVIEW",
-        "decision must be VERIFY, DISMISS, or KEEP_PENDING.",
+        "decision must be VERIFY, DISMISS, KEEP_PENDING, or PRIORITIZE.",
       );
     }
 

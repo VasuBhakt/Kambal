@@ -14,8 +14,10 @@ export type CommitResult =
 export interface SubmitReportInput {
   submissionKey: string;
   location: GeoPoint;
+  areaName?: string;
   headcountEstimate: number;
   tags: ReportTag[];
+  urgent?: boolean;
 }
 
 export interface SubmitReportResult {
@@ -64,6 +66,6 @@ export interface OperationStore {
   submitReport?(input: SubmitReportInput): Promise<SubmitReportResult>;
   reviewNeed?(
     needId: string,
-    decision: "VERIFY" | "DISMISS" | "KEEP_PENDING",
+    decision: "VERIFY" | "DISMISS" | "KEEP_PENDING" | "PRIORITIZE",
   ): Promise<ReviewNeedResult>;
 }

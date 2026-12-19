@@ -31,6 +31,7 @@ export interface Report {
   reportId: string;
   operationId: string;
   location: GeoPoint;
+  areaName?: string;
   headcountEstimate: number;
   tags: ReportTag[];
   createdAt: string;
@@ -43,6 +44,7 @@ export interface Need {
   needId: string;
   operationId: string;
   location: GeoPoint;
+  areaName?: string;
   headcountEstimate: number;
   blanketsRequired: number;
   tags: ReportTag[];

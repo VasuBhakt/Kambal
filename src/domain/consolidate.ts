@@ -73,11 +73,13 @@ export function consolidateReports(
 
     const partial = { tags, corroborationCount: independent, firstReportedAt: first };
     const pr = calculatePriority(partial, now, pc);
+    const areaName = group.find((r) => r.areaName)?.areaName;
 
     needs.push({
       needId: `need_${ids[0]}`,
       operationId,
       location: loc,
+      ...(areaName ? { areaName } : {}),
       headcountEstimate: headcount,
       blanketsRequired: Math.max(1, Math.ceil(headcount * cc.blanketsPerPerson)),
       tags,
