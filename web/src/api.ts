@@ -1,4 +1,4 @@
-import type { BoardResponse, ReportTag, SimulateResponse } from "./types";
+import type { BoardResponse, PlanDiff, ReportTag, SimulateResponse } from "./types";
 
 const ENV_API_BASE =
   (import.meta as { env?: Record<string, string> }).env?.VITE_API_URL || "http://localhost:3000";
@@ -47,7 +47,15 @@ export const api = {
       body: JSON.stringify({ withInitialPlan }),
     }),
   replan: (base: string) =>
-    req<{ status: string; board: BoardResponse }>(base, `/operations/${OPERATION_ID}/plans`, {
+    req<{
+      status: string;
+      outcome: {
+        committed: { planVersion: number };
+        diff: PlanDiff;
+        attempts: number;
+      };
+      board: BoardResponse;
+    }>(base, `/operations/${OPERATION_ID}/plans`, {
       method: "POST",
       body: JSON.stringify({}),
     }),
@@ -78,8 +86,10 @@ export const api = {
     report: {
       submissionKey: string;
       location: { lat: number; lng: number };
+      areaName?: string;
       headcountEstimate: number;
       tags: ReportTag[];
+      urgent?: boolean;
       autoReplan?: boolean;
     },
   ) =>
@@ -94,7 +104,7 @@ export const api = {
   reviewNeed: (
     base: string,
     needId: string,
-    decision: "VERIFY" | "DISMISS" | "KEEP_PENDING",
+    decision: "VERIFY" | "DISMISS" | "KEEP_PENDING" | "PRIORITIZE",
     autoReplan = true,
   ) =>
     req<{ board: BoardResponse }>(

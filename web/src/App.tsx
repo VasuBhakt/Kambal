@@ -28,10 +28,14 @@ const CREW_NAMES: Record<string, string> = {
   team_3: "Crew 3 · South Van",
 };
 
-const PRESET_LOCS = [
-  { name: "Sealdah (add sighting to existing spot)", lat: 22.56752, lng: 88.37002 },
-  { name: "Park Street (waiting spot)", lat: 22.55352, lng: 88.35232 },
-  { name: "Kalighat (new spot)", lat: 22.5204, lng: 88.3422 },
+const KOLKATA_ZONES = [
+  { name: "Kalighat", lat: 22.5204, lng: 88.3422 },
+  { name: "Ballygunge", lat: 22.528, lng: 88.3659 },
+  { name: "Park Circus", lat: 22.5431, lng: 88.3657 },
+  { name: "College Street", lat: 22.5765, lng: 88.3637 },
+  { name: "Jadavpur", lat: 22.4989, lng: 88.3714 },
+  { name: "Sealdah area", lat: 22.56752, lng: 88.37002 },
+  { name: "Park Street", lat: 22.55352, lng: 88.35232 },
 ];
 
 const crewName = (id: string) => CREW_NAMES[id] ?? id;
@@ -43,7 +47,7 @@ function waitingReason(reason: string): string {
     case "TEAM_CAPACITY_EXCEEDED":
       return "Active vans are full for this round";
     case "INSUFFICIENT_DEPOT_STOCK":
-      return "Not enough blankets left at the depot";
+      return "Depot has no unallocated blankets left";
     case "NO_AVAILABLE_TEAM":
       return "No active crew on shift right now";
     case "SHIFT_END_CONSTRAINT":
@@ -76,7 +80,7 @@ function journalLine(entry: LogEntry, labelFor: (id: string) => string): string 
       const id = m.match(/->\s*(need_\S+)/)?.[1];
       return `New street sighting added for ${id ? labelFor(id) : "a location"}.`;
     }
-    if (m.includes("NEED_REVIEWED")) return "Coordinator updated location status.";
+    if (m.includes("NEED_REVIEWED")) return "Coordinator updated location priority or status.";
   }
   if (entry.type === "PLAN_DIFF") return `Summary: ${m}`;
   return m;
@@ -179,15 +183,18 @@ export function App() {
   const [selectedNeedId, setSelectedNeedId] = useState<string | null>(null);
   const [openMathId, setOpenMathId] = useState<string | null>(null);
   const [showTech, setShowTech] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
 
   const [selectedTeam, setSelectedTeam] = useState("team_1");
   const [crewAutoReplan, setCrewAutoReplan] = useState(true);
 
   const [subKey, setSubKey] = useState(() => `sub_${Date.now()}`);
+  const [areaName, setAreaName] = useState("Kalighat");
   const [lat, setLat] = useState(22.5204);
   const [lng, setLng] = useState(88.3422);
   const [headcount, setHeadcount] = useState(3);
   const [tags, setTags] = useState<ReportTag[]>(["elderly", "no_blanket"]);
+  const [urgentReport, setUrgentReport] = useState(true);
   const [reportReply, setReportReply] = useState<string | null>(null);
 
   const toggleTheme = () => {
@@ -229,12 +236,12 @@ export function App() {
 
   const labelFor = useCallback((id: string) => needLabelMap.get(id) ?? id, [needLabelMap]);
 
-  const act = async (message: string, fn: () => Promise<void>) => {
+  const act = async (message: string | (() => string), fn: () => Promise<void>) => {
     setBusy(true);
     setError(null);
     try {
       await fn();
-      setFlash(message);
+      setFlash(typeof message === "function" ? message() : message);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Action failed");
     } finally {
@@ -242,29 +249,59 @@ export function App() {
     }
   };
 
-  const handleSimulate = () =>
-    act(
-      "Night disruption simulated: Sealdah delivered, Crew 2 stepped off-shift mid-plan, stale draft blocked, and routes adapted.",
+  const handleSimulate = () => {
+    setToolsOpen(false);
+    return act(
+      "Field disruption scenario complete: Sealdah delivered, Crew 2 stepped off-shift mid-plan, stale draft blocked, and routes adapted.",
       async () => {
         const res = await api.simulate(apiBase);
         setSimResult(res);
         setBoard(res.board);
       },
     );
+  };
 
-  const handleReplan = () =>
-    act("Recalculated routes from live crew and depot state.", async () => {
+  const handleReplan = async () => {
+    setBusy(true);
+    setError(null);
+    try {
       const res = await api.replan(apiBase);
       setSimResult(null);
       setBoard(res.board);
-    });
+      const d = res.outcome.diff;
+      const changed =
+        d.addedStopIds.length +
+        d.movedStopIds.length +
+        d.removedStopIds.length +
+        d.reorderedStopIds.length;
+      if (changed > 0) {
+        const parts: string[] = [];
+        if (d.addedStopIds.length) parts.push(`added ${d.addedStopIds.map((id) => res.board.needs.find((n) => n.needId === id)?.label ?? id).join(", ")}`);
+        if (d.movedStopIds.length) parts.push(`moved ${d.movedStopIds.map((id) => res.board.needs.find((n) => n.needId === id)?.label ?? id).join(", ")}`);
+        if (d.removedStopIds.length) parts.push(`waiting: ${d.removedStopIds.map((id) => res.board.needs.find((n) => n.needId === id)?.label ?? id).join(", ")}`);
+        setFlash(`Routes updated (Plan v${res.outcome.committed.planVersion}): ${parts.join(" · ")}.`);
+      } else if (res.board.uncovered.length > 0) {
+        setFlash(
+          `Checked routes (Plan v${res.outcome.committed.planVersion}) — ${res.board.uncovered.length} spot(s) remain waiting because active vans or depot stock are at full allocation. Restock a depot or bring an off-shift crew back to fit them.`,
+        );
+      } else {
+        setFlash(`Routes verified (Plan v${res.outcome.committed.planVersion}) — all locations are covered.`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Recalculate failed");
+    } finally {
+      setBusy(false);
+    }
+  };
 
-  const handleReset = () =>
-    act("Reset tonight’s shift to initial dispatch (Plan v1).", async () => {
+  const handleReset = () => {
+    setToolsOpen(false);
+    return act("Shift reset to starting routes (Plan v1).", async () => {
       const res = await api.reset(apiBase, true);
       setSimResult(null);
       setBoard(res.board);
     });
+  };
 
   const sendEvent = (
     message: string,
@@ -286,20 +323,33 @@ export function App() {
   const handleReportSubmit = async (reuseKey: boolean) => {
     const key = reuseKey ? subKey : `sub_${Date.now()}`;
     if (!reuseKey) setSubKey(key);
-    await act("Street sighting recorded.", async () => {
+    await act("Field sighting logged and routes recalculated.", async () => {
       const res = await api.submitReport(apiBase, {
         submissionKey: key,
         location: { lat, lng },
+        areaName: areaName.trim() || undefined,
         headcountEstimate: headcount,
         tags,
+        urgent: urgentReport,
         autoReplan: true,
       });
       setBoard(res.board);
-      setReportReply(
-        res.result.status === "DUPLICATE"
-          ? `Already logged earlier (duplicate ignored) under ${labelFor(res.result.needId)}.`
-          : `Added sighting (${res.result.reportId}) to ${labelFor(res.result.needId)} and updated routes.`,
+      const assignedRun = res.board.plan?.runs.find((r) =>
+        r.stops.some((s) => s.needId === res.result.needId),
       );
+      const resolvedName =
+        res.board.needs.find((n) => n.needId === res.result.needId)?.label ?? areaName;
+      if (res.result.status === "DUPLICATE") {
+        setReportReply(`Already received earlier (duplicate ignored) — linked to ${resolvedName}.`);
+      } else if (assignedRun) {
+        setReportReply(
+          `Logged ${resolvedName} and assigned it to ${crewName(assignedRun.teamId)}!`,
+        );
+      } else {
+        setReportReply(
+          `Logged ${resolvedName} — currently in Waiting because active vans/depots are full. Restock a depot or bring a crew back on shift to assign it.`,
+        );
+      }
     });
   };
 
@@ -321,7 +371,7 @@ export function App() {
             <span>
               <span className="brand-title">Kambal</span>
               <span className="brand-sub">
-                <span className="beacon" /> Winter Night Outreach
+                <span className="beacon" /> Cold-Wave Outreach Dispatch
               </span>
             </span>
           </button>
@@ -351,14 +401,39 @@ export function App() {
               type="button"
               className="icon-toggle"
               onClick={toggleTheme}
-              title={`Switch to ${theme === "dark" ? "morning brief" : "night shift"} theme`}
+              title={`Switch to ${theme === "dark" ? "daylight" : "night shift"} theme`}
               aria-label="Toggle theme"
             >
               {theme === "dark" ? "☀" : "☾"}
             </button>
-            <button type="button" className="btn btn-sm" disabled={busy} onClick={handleReset}>
-              Reset Night
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setToolsOpen((o) => !o)}
+            >
+              Shift Tools ▾
             </button>
+            {toolsOpen && (
+              <div className="menu-popover">
+                <div className="menu-popover-title">Scenario &amp; Reset</div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-warm"
+                  disabled={busy}
+                  onClick={handleSimulate}
+                >
+                  Simulate Mid-Plan Disruption
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy}
+                  onClick={handleReset}
+                >
+                  Reset to Starting Shift
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </header>
@@ -387,15 +462,15 @@ export function App() {
             <section className="brief-hero anim-in">
               <div>
                 <p className="eyebrow">
-                  <span className="beacon beacon-warn" /> Kolkata Cold-Wave Shift · Synthetic Demo
+                  <span className="beacon" /> Kolkata Night Operations · Active Shift
                 </p>
                 <h1 className="brief-title">
-                  Warm blankets on the road, <em>adapted as the night changes.</em>
+                  Coordinating tonight’s <em>blanket outreach</em> across the city.
                 </h1>
                 <p className="brief-sub">
-                  {totalReports} street sightings consolidated into{" "}
-                  <strong>{board?.needs.length ?? 0} hotspots</strong> (~{totalPeople} people).
-                  Duplicate sightings strengthen priority without inflating headcount.
+                  {totalReports} field sightings merged into{" "}
+                  <strong>{board?.needs.length ?? 0} zones</strong> (~{totalPeople} people).
+                  Duplicate sightings strengthen priority without inflating blanket counts.
                 </p>
               </div>
 
@@ -405,10 +480,9 @@ export function App() {
                   <button
                     type="button"
                     className="btn btn-warm"
-                    disabled={busy}
-                    onClick={handleSimulate}
+                    onClick={() => setTab("report")}
                   >
-                    {busy ? "Simulating..." : "Simulate Night Disruption"}
+                    + Log Sighting
                   </button>
                   <button type="button" className="btn" disabled={busy} onClick={handleReplan}>
                     Recalculate
@@ -459,18 +533,20 @@ export function App() {
             {(simResult || board?.latestDiff) && board && (
               <div className="story-card anim-in delay-2">
                 <div>
-                  <strong>What changed in Plan v{board.currentPlanVersion}:</strong>{" "}
+                  <strong>Latest dispatch update (Plan v{board.currentPlanVersion}):</strong>{" "}
                   <span style={{ color: "var(--ink-2)" }}>
                     {board.latestDiff?.movedStopIds.length
                       ? `${board.latestDiff.movedStopIds.map(labelFor).join(", ")} shifted to an active van.`
-                      : "Active routes are balanced."}
+                      : board.latestDiff?.addedStopIds.length
+                        ? `Added ${board.latestDiff.addedStopIds.map(labelFor).join(", ")} to active routes.`
+                        : "Active routes are balanced."}
                     {board.latestDiff?.removedStopIds.length
                       ? ` ${board.latestDiff.removedStopIds.map(labelFor).join(", ")} moved to waiting list.`
                       : ""}
                   </span>
                 </div>
                 <div className="story-beats">
-                  {simResult && (
+                  {simResult ? (
                     <>
                       <span className="tag tag-good">1. Delivery locked</span>
                       <span className="tag tag-warn">
@@ -480,8 +556,7 @@ export function App() {
                         3. Plan v{simResult.repair.committed.planVersion} live
                       </span>
                     </>
-                  )}
-                  {!simResult && (
+                  ) : (
                     <span className="tag tag-good">
                       {board.latestDiff?.metrics.completedStopsPreserved ?? reachedNeeds} completed
                       delivery preserved
@@ -678,16 +753,16 @@ export function App() {
                               disabled={busy}
                               onClick={() =>
                                 sendEvent(
-                                  `Restocked 2 blankets at ${depotName(d.depotId)}.`,
+                                  `Restocked 5 blankets at ${depotName(d.depotId)}.`,
                                   "STOCK_CHANGED",
                                   {
                                     depotId: d.depotId,
-                                    availableBlankets: d.availableBlankets + 2,
+                                    availableBlankets: d.availableBlankets + 5,
                                   },
                                 )
                               }
                             >
-                              +2 blankets
+                              +5 restock
                             </button>
                           </div>
                         </div>
@@ -698,7 +773,7 @@ export function App() {
                   <section className="card">
                     <div className="card-head">
                       <h3>Still Waiting ({board.uncovered.length})</h3>
-                      <span className="tag">Needs another van or stock</span>
+                      <span className="tag">Needs capacity or stock</span>
                     </div>
                     {board.uncovered.length === 0 ? (
                       <p style={{ margin: 0, fontSize: 13.5, color: "var(--muted)" }}>
@@ -713,7 +788,19 @@ export function App() {
                               {waitingReason(u.reason)}
                             </div>
                           </div>
-                          <span className="tag tag-warn">Waiting</span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={busy}
+                            onClick={() =>
+                              act(`Prioritized ${u.label} and recalculated routes.`, async () => {
+                                const res = await api.reviewNeed(apiBase, u.needId, "PRIORITIZE");
+                                setBoard(res.board);
+                              })
+                            }
+                          >
+                            Prioritize
+                          </button>
                         </div>
                       ))
                     )}
@@ -837,7 +924,7 @@ export function App() {
                               vulnerability ({n.priorityBreakdown.vulnerability?.toFixed(1)}) ×
                               corroboration ({n.priorityBreakdown.corroboration?.toFixed(2)}) × wait
                               time ({n.priorityBreakdown.ageFactor?.toFixed(2)}) × cold factor (
-                              {n.priorityBreakdown.coldFactor?.toFixed(1)}). Demo triage heuristic—not
+                              {n.priorityBreakdown.coldFactor?.toFixed(1)}). Triage heuristic—not
                               medical triage.
                             </div>
                           )}
@@ -957,30 +1044,40 @@ export function App() {
           <section className="card form-wrap anim-in">
             <div className="card-head">
               <div>
-                <p className="eyebrow">Community Outreach Intake</p>
-                <h2 style={{ margin: 0, fontSize: 20 }}>Share a Cold-Weather Sighting</h2>
+                <p className="eyebrow">Community &amp; Field Intake</p>
+                <h2 style={{ margin: 0, fontSize: 20 }}>Log a Cold-Weather Sighting</h2>
               </div>
               <span className="tag">Anonymous · No sign-up</span>
             </div>
             <p style={{ marginTop: 0, fontSize: 13.5, color: "var(--ink-2)" }}>
-              Spotted people sleeping rough without blankets? Send an approximate area—nearby
-              reports merge automatically so teams don’t get sent twice.
+              Report people sleeping rough without blankets. Reports within 50m merge into the same
+              zone automatically so crews aren’t dispatched twice.
             </p>
 
             <div className="field">
-              <label>Sample area quick-fill</label>
+              <label>Neighborhood / Landmark Name</label>
+              <input
+                value={areaName}
+                placeholder="e.g. Kalighat Temple Gate, Park Circus..."
+                onChange={(e) => setAreaName(e.target.value)}
+              />
+            </div>
+
+            <div className="field">
+              <label>Kolkata Neighborhood Quick-Select</label>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                {PRESET_LOCS.map((p) => (
+                {KOLKATA_ZONES.map((z) => (
                   <button
-                    key={p.name}
+                    key={z.name}
                     type="button"
-                    className="btn btn-sm"
+                    className={`btn btn-sm ${areaName === z.name ? "btn-warm" : ""}`}
                     onClick={() => {
-                      setLat(p.lat);
-                      setLng(p.lng);
+                      setAreaName(z.name);
+                      setLat(z.lat);
+                      setLng(z.lng);
                     }}
                   >
-                    {p.name}
+                    {z.name}
                   </button>
                 ))}
               </div>
@@ -1008,7 +1105,7 @@ export function App() {
             </div>
 
             <div className="field">
-              <label>Roughly how many people?</label>
+              <label>Estimated people needing blankets</label>
               <input
                 type="number"
                 min={1}
@@ -1019,7 +1116,7 @@ export function App() {
             </div>
 
             <div className="field">
-              <label>What did you notice?</label>
+              <label>Observed situation</label>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 {ALL_TAGS.map((t) => {
                   const active = tags.includes(t);
@@ -1041,6 +1138,24 @@ export function App() {
               </div>
             </div>
 
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 13.5,
+                color: "var(--ink-2)",
+                marginBottom: 14,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={urgentReport}
+                onChange={(e) => setUrgentReport(e.target.checked)}
+              />
+              Mark as urgent (exposed for hours — prioritize ahead of lower-urgency stops)
+            </label>
+
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
               <button
                 type="button"
@@ -1048,7 +1163,7 @@ export function App() {
                 disabled={busy}
                 onClick={() => handleReportSubmit(false)}
               >
-                Send Sighting &amp; Update Routes
+                Submit Sighting &amp; Assign
               </button>
               <button
                 type="button"
@@ -1056,7 +1171,7 @@ export function App() {
                 disabled={busy}
                 onClick={() => handleReportSubmit(true)}
               >
-                Re-send Same Report (Duplicate Test)
+                Re-send Same Submission
               </button>
             </div>
 
@@ -1082,7 +1197,7 @@ export function App() {
                   className="btn btn-sm"
                   onClick={() => setShowTech((v) => !v)}
                 >
-                  {showTech ? "Hide Reviewer Trace" : "Show Reviewer Trace (Concurrency Proof)"}
+                  {showTech ? "Hide Technical Trace" : "Show Concurrency Trace"}
                 </button>
               </div>
 
@@ -1151,10 +1266,10 @@ export function App() {
 
         <footer className="footnote">
           <span>
-            Synthetic Kolkata cold-wave demo data · Travel times are straight-line estimates, not
+            Sample Kolkata outreach dataset · Travel times are straight-line estimates, not
             turn-by-turn navigation.
           </span>
-          <span>Heuristic triage support — human coordinators approve dispatch.</span>
+          <span>Decision-support triage — human coordinators approve dispatch.</span>
         </footer>
       </main>
     </>
