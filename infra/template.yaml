@@ -1,0 +1,96 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Kambal local-first cold-wave outreach dispatch prototype
+
+Globals:
+  Api:
+    Cors:
+      AllowOrigin: "'*'"          # local demo only; restrict for anything real
+      AllowHeaders: "'content-type'"
+      AllowMethods: "'GET,POST,OPTIONS'"
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 20
+    MemorySize: 512
+    Environment:
+      Variables:
+        KAMBAL_TABLE_NAME: !Ref KambalOperationsTable
+        # Empty on real AWS. For LocalStack from inside a SAM container use
+        # http://host.docker.internal:4566 (localhost would point at the container itself).
+        KAMBAL_DYNAMODB_ENDPOINT: ''
+
+Resources:
+  KambalOperationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: KambalOperations
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+  KambalApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../
+      Handler: api.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref KambalOperationsTable
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            Path: /{proxy+}
+            Method: ANY
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        EntryPoints:
+          - src/handlers/api.ts
+        Target: es2022
+        Format: cjs
+        Minify: false
+        Sourcemap: true
+
+  KambalRepairFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../
+      Handler: repair.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref KambalOperationsTable
+      Events:
+        OutreachStateChanged:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - kambal.operations
+              detail-type:
+                - OutreachStateChanged
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        EntryPoints:
+          - src/handlers/repair.ts
+        Target: es2022
+        Format: cjs
+        Minify: false
+        Sourcemap: true
+
+Outputs:
+  OperationsTableName:
+    Description: DynamoDB table used by Kambal
+    Value: !Ref KambalOperationsTable
+  ApiFunctionName:
+    Description: API Lambda function
+    Value: !Ref KambalApiFunction

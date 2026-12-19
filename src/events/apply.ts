@@ -1,0 +1,53 @@
+import type { PlanningSnapshot } from "../domain/types.js";
+import type { DomainEvent } from "./contracts.js";
+
+export type MutationResult = { status: "APPLIED" } | { status: "IGNORED_STALE"; reason: string };
+
+/**
+ * Pure state transition for one domain event. MUTATES the snapshot passed in, so
+ * callers apply it to a clone and keep the clone only on APPLIED.
+ * Revision bookkeeping and idempotency live in the store, not here.
+ */
+export function applyEventToSnapshot(snap: PlanningSnapshot, ev: DomainEvent): MutationResult {
+  switch (ev.type) {
+    case "VOLUNTEER_UNAVAILABLE": {
+      const team = snap.teams.find((t) => t.teamId === ev.payload["teamId"]);
+      if (!team) return { status: "IGNORED_STALE", reason: "unknown team" };
+      if (team.status === "UNAVAILABLE") {
+        return { status: "IGNORED_STALE", reason: "team already unavailable" };
+      }
+      team.status = "UNAVAILABLE";
+      return { status: "APPLIED" };
+    }
+    case "STOP_DONE": {
+      const stopId = ev.payload["stopId"];
+      const run = snap.previousPlan?.runs.find((r) => r.stops.some((s) => s.stopId === stopId));
+      if (!run) return { status: "IGNORED_STALE", reason: "stop not in current plan" };
+      const idx = run.stops.findIndex((s) => s.stopId === stopId);
+      if (run.stops[idx]!.status === "DONE") {
+        return { status: "IGNORED_STALE", reason: "stop already done" };
+      }
+      // Stops are completed in order: completing stop i completes every earlier open stop.
+      const depot = snap.depots.find((d) => d.depotId === run.depotId);
+      for (let i = 0; i <= idx; i++) {
+        const s = run.stops[i]!;
+        if (s.status === "DONE") continue;
+        s.status = "DONE";
+        const need = snap.needs.find((n) => n.needId === s.needId);
+        if (need) need.fulfillmentStatus = "COMPLETED";
+        if (depot) depot.availableBlankets = Math.max(0, depot.availableBlankets - s.blanketsToDeliver);
+      }
+      return { status: "APPLIED" };
+    }
+    case "STOCK_CHANGED": {
+      const depot = snap.depots.find((d) => d.depotId === ev.payload["depotId"]);
+      const qty = ev.payload["availableBlankets"];
+      if (!depot) return { status: "IGNORED_STALE", reason: "unknown depot" };
+      if (typeof qty !== "number" || qty < 0) {
+        return { status: "IGNORED_STALE", reason: "invalid quantity" };
+      }
+      depot.availableBlankets = qty;
+      return { status: "APPLIED" };
+    }
+  }
+}

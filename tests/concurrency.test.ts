@@ -1,0 +1,105 @@
+import { describe, expect, it } from "vitest";
+import type { DomainEvent } from "../src/events/contracts.js";
+import { DEFAULT_PLANNER_CONFIG as CFG, planDispatch } from "../src/planner/plan.js";
+import { replan, StalePlanRetriesExhausted } from "../src/service/replan.js";
+import { buildSeedSnapshot, OPERATION_ID } from "../src/sim/seed.js";
+import { InMemoryOperationStore } from "../src/store/memory.js";
+
+const ev = (id: string, type: DomainEvent["type"], payload: Record<string, unknown>): DomainEvent => ({
+  eventId: id, operationId: OPERATION_ID, type, occurredAt: "x", payload,
+});
+const fresh = () => new InMemoryOperationStore(buildSeedSnapshot().snapshot);
+
+describe("stale-plan rejection (the headline behaviour)", () => {
+  it("commits first try when nothing changes", async () => {
+    const store = fresh();
+    const out = await replan(store, planDispatch, CFG);
+    expect(out.attempts).toBe(1);
+    expect(out.rejected).toHaveLength(0);
+  });
+
+  it("rejects a candidate when an event lands mid-calculation, then recomputes and commits", async () => {
+    const store = fresh();
+    await replan(store, planDispatch, CFG); // v1
+    const out = await replan(store, planDispatch, CFG, {
+      hooks: {
+        betweenSnapshotAndCommit: async ({ attempt }) => {
+          if (attempt === 1) await store.applyEvent(ev("evt_drop", "VOLUNTEER_UNAVAILABLE", { teamId: "team_2" }));
+        },
+      },
+    });
+    expect(out.attempts).toBe(2);
+    expect(out.rejected).toHaveLength(1);
+    expect(out.rejected[0]!.actualStateRevision).toBe(out.rejected[0]!.inputStateRevision + 1);
+    expect(out.committed.planVersion).toBeGreaterThan(out.rejected[0]!.planVersion);
+    // the replacement was computed from the NEW state: team_2 has no work
+    expect(out.committed.runs.find((r) => r.teamId === "team_2")!.stops).toHaveLength(0);
+
+    const types = (await store.getLog()).map((l) => l.type);
+    const i = types.indexOf("PLAN_REJECTED_STALE");
+    expect(i).toBeGreaterThan(-1);
+    expect(types.slice(i)).toContain("PLAN_COMMITTED");
+  });
+
+  it("two planners racing: the loser is rejected on plan version and retries", async () => {
+    const store = fresh();
+    const out = await replan(store, planDispatch, CFG, {
+      hooks: {
+        betweenSnapshotAndCommit: async ({ attempt }) => {
+          if (attempt === 1) await replan(store, planDispatch, CFG); // a second planner commits first
+        },
+      },
+    });
+    expect(out.attempts).toBe(2);
+    expect(out.rejected).toHaveLength(1);
+  });
+
+  it("gives up after bounded retries instead of looping forever", async () => {
+    const store = fresh();
+    let n = 0;
+    await expect(
+      replan(store, planDispatch, CFG, {
+        maxAttempts: 3,
+        hooks: {
+          betweenSnapshotAndCommit: async () => {
+            await store.applyEvent(ev(`evt_${n++}`, "STOCK_CHANGED", { depotId: "depot_south", availableBlankets: 8 - n }));
+          },
+        },
+      }),
+    ).rejects.toBeInstanceOf(StalePlanRetriesExhausted);
+  });
+});
+
+describe("idempotent events", () => {
+  it("a duplicate eventId is not applied twice and does not bump the revision", async () => {
+    const store = fresh();
+    await replan(store, planDispatch, CFG);
+    const before = (await store.readSnapshot()).stateRevision;
+    const e = ev("evt_dup", "VOLUNTEER_UNAVAILABLE", { teamId: "team_1" });
+    expect((await store.applyEvent(e)).status).toBe("APPLIED");
+    const mid = (await store.readSnapshot()).stateRevision;
+    expect(mid).toBe(before + 1);
+    expect((await store.applyEvent(e)).status).toBe("ALREADY_APPLIED");
+    expect((await store.readSnapshot()).stateRevision).toBe(mid);
+  });
+
+  it("an invalid event gets a terminal IGNORED_STALE outcome and no revision bump", async () => {
+    const store = fresh();
+    await replan(store, planDispatch, CFG);
+    const before = (await store.readSnapshot()).stateRevision;
+    const bad = ev("evt_bad", "STOP_DONE", { stopId: "does-not-exist" });
+    expect((await store.applyEvent(bad)).status).toBe("IGNORED_STALE");
+    expect((await store.applyEvent(bad)).status).toBe("ALREADY_APPLIED");
+    expect((await store.readSnapshot()).stateRevision).toBe(before);
+  });
+
+  it("ordinary mutations never fail each other (no expected-revision condition)", async () => {
+    const store = fresh();
+    const results = await Promise.all([
+      store.applyEvent(ev("p1", "STOCK_CHANGED", { depotId: "depot_central", availableBlankets: 9 })),
+      store.applyEvent(ev("p2", "STOCK_CHANGED", { depotId: "depot_south", availableBlankets: 5 })),
+      store.applyEvent(ev("p3", "VOLUNTEER_UNAVAILABLE", { teamId: "team_3" })),
+    ]);
+    expect(results.every((r) => r.status === "APPLIED")).toBe(true);
+  });
+});
