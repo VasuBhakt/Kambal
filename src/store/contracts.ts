@@ -1,9 +1,35 @@
-import type { PlanCandidate, PlanningSnapshot } from "../domain/types.js";
+import type {
+  GeoPoint,
+  NeedReviewStatus,
+  PlanCandidate,
+  PlanningSnapshot,
+  ReportTag,
+} from "../domain/types.js";
 import type { DomainEvent, EventApplyResult } from "../events/contracts.js";
 
 export type CommitResult =
   | { status: "COMMITTED"; newStateRevision: number }
   | { status: "STALE"; actualStateRevision: number; actualPlanVersion: number };
+
+export interface SubmitReportInput {
+  submissionKey: string;
+  location: GeoPoint;
+  headcountEstimate: number;
+  tags: ReportTag[];
+}
+
+export interface SubmitReportResult {
+  status: "CREATED" | "DUPLICATE";
+  reportId: string;
+  needId: string;
+  newStateRevision: number;
+}
+
+export interface ReviewNeedResult {
+  needId: string;
+  reviewStatus: NeedReviewStatus;
+  newStateRevision: number;
+}
 
 export interface LogEntry {
   seq: number;
@@ -34,4 +60,10 @@ export interface OperationStore {
   ): Promise<CommitResult>;
   appendLog(type: LogEntry["type"], message: string): Promise<void>;
   getLog(): Promise<LogEntry[]>;
+  getPlan?(version: number): Promise<PlanCandidate | undefined>;
+  submitReport?(input: SubmitReportInput): Promise<SubmitReportResult>;
+  reviewNeed?(
+    needId: string,
+    decision: "VERIFY" | "DISMISS" | "KEEP_PENDING",
+  ): Promise<ReviewNeedResult>;
 }

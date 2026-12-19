@@ -6,20 +6,23 @@
   "scripts": {
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:dynamo": "node -e \"process.env.KAMBAL_REQUIRE_DYNAMO='1'; require('child_process').execSync('npx vitest run tests/dynamo.integration.test.ts', {stdio:'inherit'})\"",
     "typecheck": "tsc --noEmit",
     "demo": "tsx src/cli/demo.ts",
-    "build": "sam build --template-file infra/template.yaml"
+    "seed": "tsx src/cli/seed.ts --with-plan",
+    "dev:api": "tsx src/handlers/local-server.ts",
+    "build": "node -e \"const p=require('path');process.env.PATH=p.resolve('node_modules/.bin')+p.delimiter+process.env.PATH;require('child_process').execSync('sam build --template-file infra/template.yaml',{stdio:'inherit'})\""
   },
   "devDependencies": {
     "@types/aws-lambda": "^8.10.0",
     "@types/node": "^22.0.0",
-    "esbuild": "^0.24.0",
     "tsx": "^4.19.0",
     "typescript": "^5.7.0",
     "vitest": "^2.1.0"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.700.0",
-    "@aws-sdk/lib-dynamodb": "^3.700.0"
+    "@aws-sdk/lib-dynamodb": "^3.700.0",
+    "esbuild": "^0.24.0"
   }
 }

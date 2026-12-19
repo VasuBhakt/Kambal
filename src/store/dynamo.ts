@@ -1,0 +1,924 @@
+import {
+  CreateTableCommand,
+  DescribeTableCommand,
+  DynamoDBClient,
+  ResourceNotFoundException,
+  TransactionCanceledException,
+  type CancellationReason,
+} from "@aws-sdk/client-dynamodb";
+import {
+  BatchWriteCommand,
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  TransactWriteCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
+import { consolidateReports, DEFAULT_CONSOLIDATION_CONFIG } from "../domain/consolidate.js";
+import { DEFAULT_PRIORITY_CONFIG } from "../domain/priority.js";
+import type {
+  Depot,
+  Need,
+  NeedReviewStatus,
+  PlanCandidate,
+  PlanningSnapshot,
+  Report,
+  VolunteerTeam,
+} from "../domain/types.js";
+import { applyEventToSnapshot } from "../events/apply.js";
+import type { DomainEvent, EventApplyResult } from "../events/contracts.js";
+import type {
+  CommitResult,
+  LogEntry,
+  OperationStore,
+  ReviewNeedResult,
+  SubmitReportInput,
+  SubmitReportResult,
+} from "./contracts.js";
+
+const MAX_SNAPSHOT_ATTEMPTS = 5;
+const MAX_TX_CONFLICT_RETRIES = 8;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const pk = (operationId: string) => `OP#${operationId}`;
+const logPk = (operationId: string) => `OPLOG#${operationId}`;
+const planSk = (version: number) => `PLAN#${String(version).padStart(6, "0")}`;
+const logSk = (seq: number) => `LOG#${String(seq).padStart(8, "0")}`;
+
+interface MetaItem {
+  PK: string;
+  SK: string;
+  operationId: string;
+  asOf: string;
+  stateRevision: number;
+  currentPlanVersion: number;
+}
+
+interface EventItem {
+  PK: string;
+  SK: string;
+  eventId: string;
+  operationId: string;
+  type: string;
+  occurredAt: string;
+  payload: Record<string, unknown>;
+  outcome: "APPLIED" | "IGNORED_STALE";
+  stateRevision: number;
+  reason?: string;
+  appliedAt: string;
+}
+
+function getCancellationReasons(err: unknown): CancellationReason[] | undefined {
+  if (err instanceof TransactionCanceledException) {
+    return err.CancellationReasons;
+  }
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    (err as { name?: string }).name === "TransactionCanceledException" &&
+    "CancellationReasons" in err
+  ) {
+    return (err as { CancellationReasons?: CancellationReason[] }).CancellationReasons;
+  }
+  return undefined;
+}
+
+function isConditionalCheckFailed(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    (err as { name?: string }).name === "ConditionalCheckFailedException"
+  );
+}
+
+function isResourceNotFound(err: unknown): boolean {
+  if (err instanceof ResourceNotFoundException) return true;
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    (err as { name?: string }).name === "ResourceNotFoundException"
+  );
+}
+
+function backoffMs(attempt: number): number {
+  const base = Math.min(250, 15 * 2 ** (attempt - 1));
+  return base + Math.floor(Math.random() * 20);
+}
+
+export function createDynamoClients(opts?: { endpoint?: string; region?: string }) {
+  const endpoint =
+    opts?.endpoint ??
+    (process.env.KAMBAL_DYNAMODB_ENDPOINT || process.env.DYNAMODB_ENDPOINT || undefined);
+  const region = opts?.region ?? (process.env.AWS_REGION || "ap-south-1");
+
+  const client = new DynamoDBClient({
+    region,
+    ...(endpoint
+      ? {
+          endpoint,
+          credentials: {
+            accessKeyId: process.env.AWS_ACCESS_KEY_ID || "test",
+            secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || "test",
+          },
+        }
+      : {}),
+  });
+
+  const doc = DynamoDBDocumentClient.from(client, {
+    marshallOptions: { removeUndefinedValues: true },
+  });
+
+  return { client, doc };
+}
+
+export async function ensureOperationsTable(
+  client: DynamoDBClient,
+  tableName: string,
+): Promise<void> {
+  try {
+    const desc = await client.send(new DescribeTableCommand({ TableName: tableName }));
+    if (desc.Table?.TableStatus === "ACTIVE") return;
+  } catch (err) {
+    if (!isResourceNotFound(err)) throw err;
+    await client.send(
+      new CreateTableCommand({
+        TableName: tableName,
+        BillingMode: "PAY_PER_REQUEST",
+        AttributeDefinitions: [
+          { AttributeName: "PK", AttributeType: "S" },
+          { AttributeName: "SK", AttributeType: "S" },
+        ],
+        KeySchema: [
+          { AttributeName: "PK", KeyType: "HASH" },
+          { AttributeName: "SK", KeyType: "RANGE" },
+        ],
+      }),
+    );
+  }
+
+  for (let i = 0; i < 30; i++) {
+    const desc = await client.send(new DescribeTableCommand({ TableName: tableName }));
+    if (desc.Table?.TableStatus === "ACTIVE") return;
+    await sleep(100);
+  }
+  throw new Error(`Table ${tableName} did not become ACTIVE in time`);
+}
+
+async function deletePartition(
+  doc: DynamoDBDocumentClient,
+  tableName: string,
+  partitionKey: string,
+): Promise<void> {
+  const keys: Array<{ PK: string; SK: string }> = [];
+  let exclusiveStartKey: Record<string, unknown> | undefined;
+  do {
+    const res = await doc.send(
+      new QueryCommand({
+        TableName: tableName,
+        KeyConditionExpression: "PK = :pk",
+        ExpressionAttributeValues: { ":pk": partitionKey },
+        ProjectionExpression: "PK, SK",
+        ConsistentRead: true,
+        ExclusiveStartKey: exclusiveStartKey,
+      }),
+    );
+    for (const item of res.Items ?? []) {
+      keys.push({ PK: String(item.PK), SK: String(item.SK) });
+    }
+    exclusiveStartKey = res.LastEvaluatedKey;
+  } while (exclusiveStartKey);
+
+  for (let i = 0; i < keys.length; i += 25) {
+    let unprocessed = keys.slice(i, i + 25).map((Key) => ({ DeleteRequest: { Key } }));
+    while (unprocessed.length > 0) {
+      const res = await doc.send(
+        new BatchWriteCommand({ RequestItems: { [tableName]: unprocessed } }),
+      );
+      unprocessed = (res.UnprocessedItems?.[tableName] ?? []) as typeof unprocessed;
+      if (unprocessed.length > 0) await sleep(20);
+    }
+  }
+}
+
+export async function seedOperationInDynamo(
+  doc: DynamoDBDocumentClient,
+  tableName: string,
+  snapshot: PlanningSnapshot,
+  reports: Report[] = [],
+): Promise<void> {
+  const opPk = pk(snapshot.operationId);
+  const opLogPk = logPk(snapshot.operationId);
+  await Promise.all([
+    deletePartition(doc, tableName, opPk),
+    deletePartition(doc, tableName, opLogPk),
+  ]);
+
+  const items: Record<string, unknown>[] = [
+    {
+      PK: opPk,
+      SK: "META",
+      operationId: snapshot.operationId,
+      asOf: snapshot.asOf,
+      stateRevision: snapshot.stateRevision,
+      currentPlanVersion: snapshot.currentPlanVersion,
+    } satisfies MetaItem,
+    {
+      PK: opLogPk,
+      SK: "LOG_META",
+      logSeq: 0,
+    },
+    ...snapshot.needs.map((n) => ({ PK: opPk, SK: `NEED#${n.needId}`, ...n })),
+    ...snapshot.depots.map((d) => ({ PK: opPk, SK: `DEPOT#${d.depotId}`, ...d })),
+    ...snapshot.teams.map((t) => ({ PK: opPk, SK: `TEAM#${t.teamId}`, ...t })),
+    ...reports.map((r) => ({ PK: opPk, SK: `REPORT#${r.reportId}`, ...r })),
+    ...reports.map((r) => {
+      const need = snapshot.needs.find((n) => n.reportIds.includes(r.reportId));
+      return {
+        PK: opPk,
+        SK: `SUBKEY#${r.submissionKey}`,
+        submissionKey: r.submissionKey,
+        reportId: r.reportId,
+        needId: need?.needId ?? "",
+      };
+    }),
+  ];
+
+  if (snapshot.previousPlan) {
+    items.push({
+      PK: opPk,
+      SK: planSk(snapshot.previousPlan.planVersion),
+      ...snapshot.previousPlan,
+    });
+  }
+
+  for (let i = 0; i < items.length; i += 25) {
+    let unprocessed = items.slice(i, i + 25).map((Item) => ({ PutRequest: { Item } }));
+    while (unprocessed.length > 0) {
+      const res = await doc.send(
+        new BatchWriteCommand({ RequestItems: { [tableName]: unprocessed } }),
+      );
+      unprocessed = (res.UnprocessedItems?.[tableName] ?? []) as typeof unprocessed;
+      if (unprocessed.length > 0) await sleep(20);
+    }
+  }
+}
+
+function stripKeys<T>(item: Record<string, unknown>): T {
+  const { PK: _pk, SK: _sk, ...rest } = item;
+  return rest as T;
+}
+
+export class DynamoOperationStore implements OperationStore {
+  constructor(
+    private readonly doc: DynamoDBDocumentClient,
+    private readonly tableName: string,
+    private readonly operationId: string,
+  ) {}
+
+  private async readMeta(): Promise<MetaItem> {
+    const res = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: pk(this.operationId), SK: "META" },
+        ConsistentRead: true,
+      }),
+    );
+    if (!res.Item) {
+      throw new Error(`Operation ${this.operationId} not seeded (missing META)`);
+    }
+    return res.Item as MetaItem;
+  }
+
+  private async readEvent(eventId: string): Promise<EventItem | undefined> {
+    const res = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: pk(this.operationId), SK: `EVENT#${eventId}` },
+        ConsistentRead: true,
+      }),
+    );
+    return res.Item as EventItem | undefined;
+  }
+
+  async readSnapshot(): Promise<PlanningSnapshot> {
+    for (let attempt = 1; attempt <= MAX_SNAPSHOT_ATTEMPTS; attempt++) {
+      const meta0 = await this.readMeta();
+      const r0 = meta0.stateRevision;
+
+      const items: Record<string, unknown>[] = [];
+      let exclusiveStartKey: Record<string, unknown> | undefined;
+      do {
+        const res = await this.doc.send(
+          new QueryCommand({
+            TableName: this.tableName,
+            KeyConditionExpression: "PK = :pk",
+            ExpressionAttributeValues: { ":pk": pk(this.operationId) },
+            ConsistentRead: true,
+            ExclusiveStartKey: exclusiveStartKey,
+          }),
+        );
+        items.push(...(res.Items ?? []));
+        exclusiveStartKey = res.LastEvaluatedKey;
+      } while (exclusiveStartKey);
+
+      const meta1 = await this.readMeta();
+      const r1 = meta1.stateRevision;
+      if (r0 !== r1) continue;
+
+      const needs: Need[] = [];
+      const depots: Depot[] = [];
+      const teams: VolunteerTeam[] = [];
+      let previousPlan: PlanCandidate | undefined;
+      const activePlanSk =
+        meta1.currentPlanVersion > 0 ? planSk(meta1.currentPlanVersion) : undefined;
+
+      for (const item of items) {
+        const sk = String(item.SK);
+        if (sk.startsWith("NEED#")) needs.push(stripKeys<Need>(item));
+        else if (sk.startsWith("DEPOT#")) depots.push(stripKeys<Depot>(item));
+        else if (sk.startsWith("TEAM#")) teams.push(stripKeys<VolunteerTeam>(item));
+        else if (activePlanSk && sk === activePlanSk) {
+          previousPlan = stripKeys<PlanCandidate>(item);
+        }
+      }
+
+      return {
+        operationId: meta1.operationId,
+        asOf: meta1.asOf,
+        stateRevision: r1,
+        currentPlanVersion: meta1.currentPlanVersion,
+        needs,
+        depots,
+        teams,
+        ...(previousPlan ? { previousPlan } : {}),
+      };
+    }
+
+    throw new Error("SNAPSHOT_REVISION_UNSTABLE");
+  }
+
+  async applyEvent(event: DomainEvent): Promise<EventApplyResult> {
+    const existing = await this.readEvent(event.eventId);
+    if (existing) {
+      await this.appendLog(
+        "EVENT_DUPLICATE",
+        `${event.eventId} ${event.type} already ${existing.outcome}`,
+      );
+      return { status: "ALREADY_APPLIED", priorStateRevision: existing.stateRevision };
+    }
+
+    for (let attempt = 1; attempt <= MAX_TX_CONFLICT_RETRIES; attempt++) {
+      const snap = await this.readSnapshot();
+      const draft = structuredClone(snap);
+      const result = applyEventToSnapshot(draft, event);
+
+      if (result.status === "IGNORED_STALE") {
+        try {
+          await this.doc.send(
+            new PutCommand({
+              TableName: this.tableName,
+              Item: {
+                PK: pk(this.operationId),
+                SK: `EVENT#${event.eventId}`,
+                eventId: event.eventId,
+                operationId: event.operationId,
+                type: event.type,
+                occurredAt: event.occurredAt,
+                payload: event.payload,
+                outcome: "IGNORED_STALE",
+                stateRevision: snap.stateRevision,
+                reason: result.reason,
+                appliedAt: new Date().toISOString(),
+              } satisfies EventItem,
+              ConditionExpression: "attribute_not_exists(PK)",
+            }),
+          );
+          await this.appendLog("EVENT_IGNORED", `${event.eventId} ${event.type}: ${result.reason}`);
+          return { status: "IGNORED_STALE", reason: result.reason };
+        } catch (err) {
+          if (isConditionalCheckFailed(err)) {
+            const dup = await this.readEvent(event.eventId);
+            await this.appendLog(
+              "EVENT_DUPLICATE",
+              `${event.eventId} ${event.type} already ${dup?.outcome ?? "RECORDED"}`,
+            );
+            return { status: "ALREADY_APPLIED", priorStateRevision: dup?.stateRevision };
+          }
+          throw err;
+        }
+      }
+
+      const eventPut = {
+        Put: {
+          TableName: this.tableName,
+          Item: {
+            PK: pk(this.operationId),
+            SK: `EVENT#${event.eventId}`,
+            eventId: event.eventId,
+            operationId: event.operationId,
+            type: event.type,
+            occurredAt: event.occurredAt,
+            payload: event.payload,
+            outcome: "APPLIED",
+            stateRevision: snap.stateRevision + 1,
+            appliedAt: new Date().toISOString(),
+          } satisfies EventItem,
+          ConditionExpression: "attribute_not_exists(PK)",
+        },
+      };
+
+      // Ordinary mutations increment stateRevision UNCONDITIONALLY (ADD), never with expected-revision.
+      const metaUpdate =
+        event.type === "STOP_DONE"
+          ? {
+              Update: {
+                TableName: this.tableName,
+                Key: { PK: pk(this.operationId), SK: "META" },
+                ConditionExpression: "currentPlanVersion = :pv",
+                UpdateExpression: "ADD stateRevision :one",
+                ExpressionAttributeValues: { ":one": 1, ":pv": snap.currentPlanVersion },
+              },
+            }
+          : {
+              Update: {
+                TableName: this.tableName,
+                Key: { PK: pk(this.operationId), SK: "META" },
+                UpdateExpression: "ADD stateRevision :one",
+                ExpressionAttributeValues: { ":one": 1 },
+              },
+            };
+
+      const domainUpdates: NonNullable<
+        ConstructorParameters<typeof TransactWriteCommand>[0]["TransactItems"]
+      > = [];
+
+      if (event.type === "VOLUNTEER_UNAVAILABLE") {
+        const teamId = String(event.payload["teamId"]);
+        domainUpdates.push({
+          Update: {
+            TableName: this.tableName,
+            Key: { PK: pk(this.operationId), SK: `TEAM#${teamId}` },
+            UpdateExpression: "SET #st = :st",
+            ExpressionAttributeNames: { "#st": "status" },
+            ExpressionAttributeValues: { ":st": "UNAVAILABLE" },
+          },
+        });
+      } else if (event.type === "STOCK_CHANGED") {
+        const depotId = String(event.payload["depotId"]);
+        const qty = Number(event.payload["availableBlankets"]);
+        domainUpdates.push({
+          Update: {
+            TableName: this.tableName,
+            Key: { PK: pk(this.operationId), SK: `DEPOT#${depotId}` },
+            UpdateExpression: "SET availableBlankets = :qty",
+            ExpressionAttributeValues: { ":qty": qty },
+          },
+        });
+      } else if (event.type === "STOP_DONE") {
+        const updatedPlan = draft.previousPlan!;
+        const oldPlan = snap.previousPlan!;
+        domainUpdates.push({
+          Update: {
+            TableName: this.tableName,
+            Key: { PK: pk(this.operationId), SK: planSk(snap.currentPlanVersion) },
+            UpdateExpression: "SET runs = :runs",
+            ExpressionAttributeValues: { ":runs": updatedPlan.runs },
+          },
+        });
+
+        const stopId = event.payload["stopId"];
+        const runIdx = updatedPlan.runs.findIndex((r) =>
+          r.stops.some((s) => s.stopId === stopId),
+        );
+        const newRun = updatedPlan.runs[runIdx]!;
+        const oldRun = oldPlan.runs[runIdx]!;
+
+        for (let i = 0; i < newRun.stops.length; i++) {
+          const ns = newRun.stops[i]!;
+          const os = oldRun.stops[i]!;
+          if (ns.status === "DONE" && os.status !== "DONE") {
+            domainUpdates.push({
+              Update: {
+                TableName: this.tableName,
+                Key: { PK: pk(this.operationId), SK: `NEED#${ns.needId}` },
+                UpdateExpression: "SET fulfillmentStatus = :completed",
+                ExpressionAttributeValues: { ":completed": "COMPLETED" },
+              },
+            });
+          }
+        }
+
+        const updatedDepot = draft.depots.find((d) => d.depotId === newRun.depotId);
+        if (updatedDepot) {
+          domainUpdates.push({
+            Update: {
+              TableName: this.tableName,
+              Key: { PK: pk(this.operationId), SK: `DEPOT#${updatedDepot.depotId}` },
+              UpdateExpression: "SET availableBlankets = :avail",
+              ExpressionAttributeValues: { ":avail": updatedDepot.availableBlankets },
+            },
+          });
+        }
+      }
+
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [eventPut, metaUpdate, ...domainUpdates],
+          }),
+        );
+        const metaAfter = await this.readMeta();
+        await this.appendLog(
+          "EVENT_APPLIED",
+          `${event.eventId} ${event.type} -> state revision ${metaAfter.stateRevision}`,
+        );
+        return { status: "APPLIED", newStateRevision: metaAfter.stateRevision };
+      } catch (err) {
+        const reasons = getCancellationReasons(err);
+        if (reasons) {
+          // Index 0 is eventPut idempotency condition -> duplicate, never retry.
+          if (reasons[0]?.Code === "ConditionalCheckFailed") {
+            const dup = await this.readEvent(event.eventId);
+            await this.appendLog(
+              "EVENT_DUPLICATE",
+              `${event.eventId} ${event.type} already ${dup?.outcome ?? "RECORDED"}`,
+            );
+            return { status: "ALREADY_APPLIED", priorStateRevision: dup?.stateRevision };
+          }
+          const hasTxConflict = reasons.some((r) => r.Code === "TransactionConflict");
+          const planMovedUnderStopDone =
+            event.type === "STOP_DONE" && reasons[1]?.Code === "ConditionalCheckFailed";
+          if ((hasTxConflict || planMovedUnderStopDone) && attempt < MAX_TX_CONFLICT_RETRIES) {
+            await sleep(backoffMs(attempt));
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
+
+    throw new Error(`APPLY_EVENT_CONFLICTS_EXHAUSTED for ${event.eventId}`);
+  }
+
+  async commitPlan(
+    candidate: PlanCandidate,
+    expected: { stateRevision: number; parentVersion: number },
+  ): Promise<CommitResult> {
+    for (let attempt = 1; attempt <= MAX_TX_CONFLICT_RETRIES; attempt++) {
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: { PK: pk(this.operationId), SK: "META" },
+                  ConditionExpression:
+                    "stateRevision = :expRev AND currentPlanVersion = :expParent",
+                  UpdateExpression: "SET currentPlanVersion = :newVer ADD stateRevision :one",
+                  ExpressionAttributeValues: {
+                    ":expRev": expected.stateRevision,
+                    ":expParent": expected.parentVersion,
+                    ":newVer": candidate.planVersion,
+                    ":one": 1,
+                  },
+                },
+              },
+              {
+                Put: {
+                  TableName: this.tableName,
+                  Item: {
+                    PK: pk(this.operationId),
+                    SK: planSk(candidate.planVersion),
+                    ...candidate,
+                  },
+                  ConditionExpression: "attribute_not_exists(PK)",
+                },
+              },
+            ],
+          }),
+        );
+        return { status: "COMMITTED", newStateRevision: expected.stateRevision + 1 };
+      } catch (err) {
+        const reasons = getCancellationReasons(err);
+        if (reasons) {
+          // Only retry transient TransactionConflict; ConditionalCheckFailed IS the stale signal.
+          const hasConditionalFailure = reasons.some((r) => r.Code === "ConditionalCheckFailed");
+          if (hasConditionalFailure) {
+            const actual = await this.readMeta();
+            return {
+              status: "STALE",
+              actualStateRevision: actual.stateRevision,
+              actualPlanVersion: actual.currentPlanVersion,
+            };
+          }
+          const hasTxConflict = reasons.some((r) => r.Code === "TransactionConflict");
+          if (hasTxConflict && attempt < MAX_TX_CONFLICT_RETRIES) {
+            await sleep(backoffMs(attempt));
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
+
+    throw new Error(`COMMIT_PLAN_CONFLICTS_EXHAUSTED for v${candidate.planVersion}`);
+  }
+
+  async appendLog(type: LogEntry["type"], message: string): Promise<void> {
+    const res = await this.doc.send(
+      new UpdateCommand({
+        TableName: this.tableName,
+        Key: { PK: logPk(this.operationId), SK: "LOG_META" },
+        UpdateExpression: "ADD logSeq :one",
+        ExpressionAttributeValues: { ":one": 1 },
+        ReturnValues: "UPDATED_NEW",
+      }),
+    );
+    const seq = Number(res.Attributes?.logSeq ?? 1);
+    await this.doc.send(
+      new PutCommand({
+        TableName: this.tableName,
+        Item: {
+          PK: logPk(this.operationId),
+          SK: logSk(seq),
+          seq,
+          type,
+          message,
+          createdAt: new Date().toISOString(),
+        },
+      }),
+    );
+  }
+
+  async getLog(): Promise<LogEntry[]> {
+    const entries: LogEntry[] = [];
+    let exclusiveStartKey: Record<string, unknown> | undefined;
+    do {
+      const res = await this.doc.send(
+        new QueryCommand({
+          TableName: this.tableName,
+          KeyConditionExpression: "PK = :pk AND begins_with(SK, :prefix)",
+          ExpressionAttributeValues: {
+            ":pk": logPk(this.operationId),
+            ":prefix": "LOG#",
+          },
+          ConsistentRead: true,
+          ExclusiveStartKey: exclusiveStartKey,
+        }),
+      );
+      for (const item of res.Items ?? []) {
+        entries.push({
+          seq: Number(item.seq),
+          type: item.type as LogEntry["type"],
+          message: String(item.message),
+        });
+      }
+      exclusiveStartKey = res.LastEvaluatedKey;
+    } while (exclusiveStartKey);
+    return entries.sort((a, b) => a.seq - b.seq);
+  }
+
+  async exists(): Promise<boolean> {
+    const res = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: pk(this.operationId), SK: "META" },
+        ConsistentRead: true,
+      }),
+    );
+    return Boolean(res.Item);
+  }
+
+  async getPlan(version: number): Promise<PlanCandidate | undefined> {
+    if (version <= 0) return undefined;
+    const res = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: pk(this.operationId), SK: planSk(version) },
+        ConsistentRead: true,
+      }),
+    );
+    return res.Item ? stripKeys<PlanCandidate>(res.Item as Record<string, unknown>) : undefined;
+  }
+
+  async submitReport(input: SubmitReportInput): Promise<SubmitReportResult> {
+    const subRes = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: pk(this.operationId), SK: `SUBKEY#${input.submissionKey}` },
+        ConsistentRead: true,
+      }),
+    );
+    if (subRes.Item) {
+      const meta = await this.readMeta();
+      return {
+        status: "DUPLICATE",
+        reportId: String(subRes.Item.reportId),
+        needId: String(subRes.Item.needId),
+        newStateRevision: meta.stateRevision,
+      };
+    }
+
+    for (let attempt = 1; attempt <= MAX_TX_CONFLICT_RETRIES; attempt++) {
+      const snap = await this.readSnapshot();
+      const existingReports: Report[] = [];
+      let esk: Record<string, unknown> | undefined;
+      do {
+        const q = await this.doc.send(
+          new QueryCommand({
+            TableName: this.tableName,
+            KeyConditionExpression: "PK = :pk AND begins_with(SK, :prefix)",
+            ExpressionAttributeValues: { ":pk": pk(this.operationId), ":prefix": "REPORT#" },
+            ConsistentRead: true,
+            ExclusiveStartKey: esk,
+          }),
+        );
+        for (const item of q.Items ?? []) {
+          existingReports.push(stripKeys<Report>(item as Record<string, unknown>));
+        }
+        esk = q.LastEvaluatedKey;
+      } while (esk);
+
+      const reportId = `rpt_${String(existingReports.length + 1).padStart(3, "0")}`;
+      const newReport: Report = {
+        reportId,
+        operationId: this.operationId,
+        location: input.location,
+        headcountEstimate: input.headcountEstimate,
+        tags: input.tags,
+        createdAt: snap.asOf,
+        status: "NEW",
+        submissionKey: input.submissionKey,
+        reporterKeyHash: `sub_${input.submissionKey}`,
+      };
+      const allReports = [...existingReports, newReport];
+      const prevById = new Map(snap.needs.map((n) => [n.needId, n]));
+      const consolidated = consolidateReports(
+        allReports,
+        this.operationId,
+        new Date(snap.asOf),
+        DEFAULT_CONSOLIDATION_CONFIG,
+        DEFAULT_PRIORITY_CONFIG,
+      );
+      for (const need of consolidated) {
+        const prev = prevById.get(need.needId);
+        if (prev) {
+          need.reviewStatus = prev.reviewStatus;
+          need.fulfillmentStatus = prev.fulfillmentStatus;
+        }
+      }
+      const targetNeed = consolidated.find((n) => n.reportIds.includes(reportId))!;
+
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                Put: {
+                  TableName: this.tableName,
+                  Item: {
+                    PK: pk(this.operationId),
+                    SK: `SUBKEY#${input.submissionKey}`,
+                    submissionKey: input.submissionKey,
+                    reportId,
+                    needId: targetNeed.needId,
+                  },
+                  ConditionExpression: "attribute_not_exists(PK)",
+                },
+              },
+              {
+                Put: {
+                  TableName: this.tableName,
+                  Item: { PK: pk(this.operationId), SK: `REPORT#${reportId}`, ...newReport },
+                  ConditionExpression: "attribute_not_exists(PK)",
+                },
+              },
+              {
+                Put: {
+                  TableName: this.tableName,
+                  Item: {
+                    PK: pk(this.operationId),
+                    SK: `NEED#${targetNeed.needId}`,
+                    ...targetNeed,
+                  },
+                },
+              },
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: { PK: pk(this.operationId), SK: "META" },
+                  UpdateExpression: "ADD stateRevision :one",
+                  ExpressionAttributeValues: { ":one": 1 },
+                },
+              },
+            ],
+          }),
+        );
+        const metaAfter = await this.readMeta();
+        await this.appendLog(
+          "EVENT_APPLIED",
+          `REPORT_SUBMITTED ${reportId} -> ${targetNeed.needId} (state revision ${metaAfter.stateRevision})`,
+        );
+        return {
+          status: "CREATED",
+          reportId,
+          needId: targetNeed.needId,
+          newStateRevision: metaAfter.stateRevision,
+        };
+      } catch (err) {
+        const reasons = getCancellationReasons(err);
+        if (reasons?.[0]?.Code === "ConditionalCheckFailed") {
+          const dup = await this.doc.send(
+            new GetCommand({
+              TableName: this.tableName,
+              Key: { PK: pk(this.operationId), SK: `SUBKEY#${input.submissionKey}` },
+              ConsistentRead: true,
+            }),
+          );
+          const meta = await this.readMeta();
+          return {
+            status: "DUPLICATE",
+            reportId: String(dup.Item?.reportId ?? reportId),
+            needId: String(dup.Item?.needId ?? targetNeed.needId),
+            newStateRevision: meta.stateRevision,
+          };
+        }
+        if (
+          reasons?.some((r) => r.Code === "TransactionConflict") &&
+          attempt < MAX_TX_CONFLICT_RETRIES
+        ) {
+          await sleep(backoffMs(attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(`SUBMIT_REPORT_CONFLICTS_EXHAUSTED for ${input.submissionKey}`);
+  }
+
+  async reviewNeed(
+    needId: string,
+    decision: "VERIFY" | "DISMISS" | "KEEP_PENDING",
+  ): Promise<ReviewNeedResult> {
+    const statusMap: Record<typeof decision, NeedReviewStatus> = {
+      VERIFY: "VERIFIED",
+      DISMISS: "DISMISSED",
+      KEEP_PENDING: "PENDING",
+    };
+    const reviewStatus = statusMap[decision];
+
+    for (let attempt = 1; attempt <= MAX_TX_CONFLICT_RETRIES; attempt++) {
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: { PK: pk(this.operationId), SK: `NEED#${needId}` },
+                  ConditionExpression: "attribute_exists(PK)",
+                  UpdateExpression: "SET reviewStatus = :rs",
+                  ExpressionAttributeValues: { ":rs": reviewStatus },
+                },
+              },
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: { PK: pk(this.operationId), SK: "META" },
+                  UpdateExpression: "ADD stateRevision :one",
+                  ExpressionAttributeValues: { ":one": 1 },
+                },
+              },
+            ],
+          }),
+        );
+        const metaAfter = await this.readMeta();
+        await this.appendLog(
+          "EVENT_APPLIED",
+          `NEED_REVIEWED ${needId} -> ${reviewStatus} (state revision ${metaAfter.stateRevision})`,
+        );
+        return { needId, reviewStatus, newStateRevision: metaAfter.stateRevision };
+      } catch (err) {
+        const reasons = getCancellationReasons(err);
+        if (reasons?.[0]?.Code === "ConditionalCheckFailed") {
+          throw new Error(`Unknown need ${needId}`);
+        }
+        if (
+          reasons?.some((r) => r.Code === "TransactionConflict") &&
+          attempt < MAX_TX_CONFLICT_RETRIES
+        ) {
+          await sleep(backoffMs(attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(`REVIEW_NEED_CONFLICTS_EXHAUSTED for ${needId}`);
+  }
+}

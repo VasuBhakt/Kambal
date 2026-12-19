@@ -1,16 +1,36 @@
-import type { PlanCandidate, PlanningSnapshot } from "../domain/types.js";
+import { consolidateReports, DEFAULT_CONSOLIDATION_CONFIG } from "../domain/consolidate.js";
+import { DEFAULT_PRIORITY_CONFIG } from "../domain/priority.js";
+import type { NeedReviewStatus, PlanCandidate, PlanningSnapshot, Report } from "../domain/types.js";
 import type { DomainEvent, EventApplyResult } from "../events/contracts.js";
 import { applyEventToSnapshot } from "../events/apply.js";
-import type { CommitResult, LogEntry, OperationStore } from "./contracts.js";
+import type {
+  CommitResult,
+  LogEntry,
+  OperationStore,
+  ReviewNeedResult,
+  SubmitReportInput,
+  SubmitReportResult,
+} from "./contracts.js";
 
 export class InMemoryOperationStore implements OperationStore {
   private state: PlanningSnapshot;
   private readonly seen = new Map<string, { outcome: string; revision: number }>();
+  private readonly plans = new Map<number, PlanCandidate>();
+  private readonly reports: Report[] = [];
+  private readonly submissionKeys = new Map<string, { reportId: string; needId: string }>();
   private readonly log: LogEntry[] = [];
   private seq = 0;
 
-  constructor(initial: PlanningSnapshot) {
+  constructor(initial: PlanningSnapshot, initialReports: Report[] = []) {
     this.state = structuredClone(initial);
+    if (initial.previousPlan) {
+      this.plans.set(initial.previousPlan.planVersion, structuredClone(initial.previousPlan));
+    }
+    this.reports = structuredClone(initialReports);
+    for (const r of this.reports) {
+      const need = this.state.needs.find((n) => n.reportIds.includes(r.reportId));
+      if (need) this.submissionKeys.set(r.submissionKey, { reportId: r.reportId, needId: need.needId });
+    }
   }
 
   async readSnapshot(): Promise<PlanningSnapshot> {
@@ -58,7 +78,97 @@ export class InMemoryOperationStore implements OperationStore {
     this.state.previousPlan = structuredClone(candidate);
     this.state.currentPlanVersion = candidate.planVersion;
     this.state.stateRevision += 1;
+    this.plans.set(candidate.planVersion, structuredClone(candidate));
     return { status: "COMMITTED", newStateRevision: this.state.stateRevision };
+  }
+
+  async getPlan(version: number): Promise<PlanCandidate | undefined> {
+    if (this.state.previousPlan?.planVersion === version) {
+      return structuredClone(this.state.previousPlan);
+    }
+    const found = this.plans.get(version);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  async submitReport(input: SubmitReportInput): Promise<SubmitReportResult> {
+    const existing = this.submissionKeys.get(input.submissionKey);
+    if (existing) {
+      return {
+        status: "DUPLICATE",
+        reportId: existing.reportId,
+        needId: existing.needId,
+        newStateRevision: this.state.stateRevision,
+      };
+    }
+
+    const reportId = `rpt_${String(this.reports.length + 1).padStart(3, "0")}`;
+    const report: Report = {
+      reportId,
+      operationId: this.state.operationId,
+      location: input.location,
+      headcountEstimate: input.headcountEstimate,
+      tags: input.tags,
+      createdAt: this.state.asOf,
+      status: "NEW",
+      submissionKey: input.submissionKey,
+      reporterKeyHash: `sub_${input.submissionKey}`,
+    };
+    this.reports.push(report);
+
+    const prevById = new Map(this.state.needs.map((n) => [n.needId, n]));
+    const consolidated = consolidateReports(
+      this.reports,
+      this.state.operationId,
+      new Date(this.state.asOf),
+      DEFAULT_CONSOLIDATION_CONFIG,
+      DEFAULT_PRIORITY_CONFIG,
+    );
+    for (const need of consolidated) {
+      const prev = prevById.get(need.needId);
+      if (prev) {
+        need.reviewStatus = prev.reviewStatus;
+        need.fulfillmentStatus = prev.fulfillmentStatus;
+      }
+    }
+    this.state.needs = consolidated;
+    this.state.stateRevision += 1;
+
+    const targetNeed = consolidated.find((n) => n.reportIds.includes(reportId))!;
+    this.submissionKeys.set(input.submissionKey, { reportId, needId: targetNeed.needId });
+    await this.appendLog(
+      "EVENT_APPLIED",
+      `REPORT_SUBMITTED ${reportId} -> ${targetNeed.needId} (state revision ${this.state.stateRevision})`,
+    );
+    return {
+      status: "CREATED",
+      reportId,
+      needId: targetNeed.needId,
+      newStateRevision: this.state.stateRevision,
+    };
+  }
+
+  async reviewNeed(
+    needId: string,
+    decision: "VERIFY" | "DISMISS" | "KEEP_PENDING",
+  ): Promise<ReviewNeedResult> {
+    const need = this.state.needs.find((n) => n.needId === needId);
+    if (!need) throw new Error(`Unknown need ${needId}`);
+    const statusMap: Record<typeof decision, NeedReviewStatus> = {
+      VERIFY: "VERIFIED",
+      DISMISS: "DISMISSED",
+      KEEP_PENDING: "PENDING",
+    };
+    need.reviewStatus = statusMap[decision];
+    this.state.stateRevision += 1;
+    await this.appendLog(
+      "EVENT_APPLIED",
+      `NEED_REVIEWED ${needId} -> ${need.reviewStatus} (state revision ${this.state.stateRevision})`,
+    );
+    return {
+      needId,
+      reviewStatus: need.reviewStatus,
+      newStateRevision: this.state.stateRevision,
+    };
   }
 
   async appendLog(type: LogEntry["type"], message: string): Promise<void> {
