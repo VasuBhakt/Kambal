@@ -123,4 +123,37 @@ describe("API router (board, simulation, events, reports, review, volunteer run)
     expect(runRes.statusCode).toBe(200);
     expect((runRes.body as { team: { teamId: string } }).team.teamId).toBe("team_1");
   });
+
+  it("supports marking a team off-shift and bringing them back on shift", async () => {
+    const resolve = createTestResolver();
+    await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${OPERATION_ID}/events`,
+        rawBody: JSON.stringify({
+          eventId: "evt_off_1",
+          type: "VOLUNTEER_UNAVAILABLE",
+          payload: { teamId: "team_2" },
+        }),
+      },
+      resolve,
+    );
+    const back = await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${OPERATION_ID}/events`,
+        rawBody: JSON.stringify({
+          eventId: "evt_on_1",
+          type: "VOLUNTEER_AVAILABLE",
+          payload: { teamId: "team_2" },
+          autoReplan: true,
+        }),
+      },
+      resolve,
+    );
+    expect(back.statusCode).toBe(200);
+    const teams = (back.body as { board: { teams: Array<{ teamId: string; status: string }> } })
+      .board.teams;
+    expect(teams.find((t) => t.teamId === "team_2")?.status).toBe("AVAILABLE");
+  });
 });

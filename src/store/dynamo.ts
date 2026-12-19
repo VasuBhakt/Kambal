@@ -457,15 +457,16 @@ export class DynamoOperationStore implements OperationStore {
         ConstructorParameters<typeof TransactWriteCommand>[0]["TransactItems"]
       > = [];
 
-      if (event.type === "VOLUNTEER_UNAVAILABLE") {
+      if (event.type === "VOLUNTEER_UNAVAILABLE" || event.type === "VOLUNTEER_AVAILABLE") {
         const teamId = String(event.payload["teamId"]);
+        const nextStatus = event.type === "VOLUNTEER_UNAVAILABLE" ? "UNAVAILABLE" : "AVAILABLE";
         domainUpdates.push({
           Update: {
             TableName: this.tableName,
             Key: { PK: pk(this.operationId), SK: `TEAM#${teamId}` },
             UpdateExpression: "SET #st = :st",
             ExpressionAttributeNames: { "#st": "status" },
-            ExpressionAttributeValues: { ":st": "UNAVAILABLE" },
+            ExpressionAttributeValues: { ":st": nextStatus },
           },
         });
       } else if (event.type === "STOCK_CHANGED") {

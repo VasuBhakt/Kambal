@@ -232,6 +232,7 @@ export async function routeApiRequest(
     const type = body.type as DomainEventType;
     const validTypes: DomainEventType[] = [
       "VOLUNTEER_UNAVAILABLE",
+      "VOLUNTEER_AVAILABLE",
       "STOP_DONE",
       "STOCK_CHANGED",
     ];
@@ -239,7 +240,7 @@ export async function routeApiRequest(
       return apiError(
         400,
         "INVALID_EVENT",
-        "Event requires a non-empty eventId and valid type (VOLUNTEER_UNAVAILABLE, STOP_DONE, STOCK_CHANGED).",
+        "Event requires a non-empty eventId and valid type (VOLUNTEER_UNAVAILABLE, VOLUNTEER_AVAILABLE, STOP_DONE, STOCK_CHANGED).",
       );
     }
     const payload =

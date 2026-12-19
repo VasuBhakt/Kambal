@@ -1,5 +1,9 @@
 /** MVP event set (STOP_NOT_FOUND and NEW_REPORT_CONFIRMED were cut). */
-export type DomainEventType = "VOLUNTEER_UNAVAILABLE" | "STOP_DONE" | "STOCK_CHANGED";
+export type DomainEventType =
+  | "VOLUNTEER_UNAVAILABLE"
+  | "VOLUNTEER_AVAILABLE"
+  | "STOP_DONE"
+  | "STOCK_CHANGED";
 
 export interface DomainEvent<TPayload = Record<string, unknown>> {
   eventId: string;

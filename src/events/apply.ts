@@ -10,13 +10,15 @@ export type MutationResult = { status: "APPLIED" } | { status: "IGNORED_STALE"; 
  */
 export function applyEventToSnapshot(snap: PlanningSnapshot, ev: DomainEvent): MutationResult {
   switch (ev.type) {
-    case "VOLUNTEER_UNAVAILABLE": {
+    case "VOLUNTEER_UNAVAILABLE":
+    case "VOLUNTEER_AVAILABLE": {
+      const target = ev.type === "VOLUNTEER_UNAVAILABLE" ? "UNAVAILABLE" : "AVAILABLE";
       const team = snap.teams.find((t) => t.teamId === ev.payload["teamId"]);
       if (!team) return { status: "IGNORED_STALE", reason: "unknown team" };
-      if (team.status === "UNAVAILABLE") {
-        return { status: "IGNORED_STALE", reason: "team already unavailable" };
+      if (team.status === target) {
+        return { status: "IGNORED_STALE", reason: `team already ${target.toLowerCase()}` };
       }
-      team.status = "UNAVAILABLE";
+      team.status = target;
       return { status: "APPLIED" };
     }
     case "STOP_DONE": {
