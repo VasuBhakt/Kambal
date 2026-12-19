@@ -6,25 +6,18 @@ Kambal helps an outreach coordinator turn scattered, potentially duplicated repo
 
 > **Prototype status:** This repository is a starter pack: product/technical specifications, API and data contracts, a small TypeScript domain scaffold, test placeholders, and an AWS SAM template. It is not a finished deployment or a validated operational safety system.
 
-## Implementation status (v0.2)
+## Implementation status (v0.3 — Full MVP + Stretch Views)
 
-Working and tested (`npm test` = 31 tests, `npm run typecheck` clean, `npm run demo` prints a full scripted night):
+Working and tested:
 
-- Report consolidation: single-link clustering, MAX headcount, distinct-reporter corroboration, expiry. Age is measured from the **first** report.
-- Explainable priority score with breakdown.
-- Pure planner: greedy priority-ordered insertion + bounded relocate local search. Enforces vehicle capacity, **shared depot stock across teams**, shift end, no duplicate assignment; every uncovered need carries a reason. Hard constraints beat the freeze rule (stock that no longer exists releases the lowest-priority committed stops).
-- Repair: completed stops fixed, next stop of each available team frozen, dropout reassignment, disruption penalty, structured diff (added / removed / moved / reordered / unchanged + metrics). `stopId === needId`.
-- Events: `VOLUNTEER_UNAVAILABLE`, `STOP_DONE`, `STOCK_CHANGED`, idempotent by `eventId`; ordinary mutations bump `stateRevision` unconditionally.
-- Stale-plan rejection: `replan()` with a deterministic barrier hook. A real event lands mid-calculation, the stale candidate is rejected by the commit check, a fresh snapshot is replanned and committed. Reference implementation is `InMemoryOperationStore`.
+- **Report consolidation & intake:** single-link clustering, MAX headcount, distinct-reporter corroboration, expiry, and idempotent anonymous report submission (`POST /operations/{id}/reports` by `submissionKey`) + coordinator review (`VERIFY` / `DISMISS`). Age is measured from the **first** report.
+- **Explainable priority score** with per-factor breakdown (`vulnerability × corroboration × age × cold`).
+- **Pure planner & repair:** greedy priority-ordered insertion + bounded relocate local search. Enforces vehicle capacity, **shared depot stock across teams**, shift end, no duplicate assignment; every uncovered need carries a reason. Hard constraints beat the freeze rule (stock that no longer exists releases the lowest-priority committed stops). Completed stops fixed, next stop frozen, dropout reassignment, disruption penalty, structured diff (`added` / `removed` / `moved` / `reordered` / `unchanged` + metrics). `stopId === needId`.
+- **Events & concurrency (`InMemoryOperationStore` + `DynamoOperationStore`):** `VOLUNTEER_UNAVAILABLE`, `STOP_DONE`, `STOCK_CHANGED`, idempotent by `eventId`; ordinary mutations increment `stateRevision` unconditionally (`ADD`); `commitPlan` uses a single `TransactWriteItems` conditional on `stateRevision` and `currentPlanVersion`. `CancellationReasons` are inspected so only `TransactionConflict` retries with backoff; `ConditionalCheckFailed` returns `STALE` or `ALREADY_APPLIED`.
+- **API & SAM bundle:** `GET /board`, `POST /plans`, `POST /events`, `POST /simulate` (real `betweenSnapshotAndCommit` barrier hook against DynamoDB), `POST /reset`, `POST /reports`, `POST /needs/{needId}/review`, `GET /teams/{teamId}/run`. Runs via `sam build` + `sam local start-api` or the fast Node HTTP wrapper (`npm run dev:api`).
+- **Coordinator Board UI (`web/`):** React + Vite dashboard polling `/board`, displaying needs, depots, runs, uncovered reasons, SVG coordinate plot, live concurrency audit log, stale-plan rejection banner, structured diff, plus **Volunteer Run View** and **Anonymous Street Report** tabs.
 
-Not built yet (in priority order):
-
-1. **DynamoDB store** implementing `OperationStore` (conditional `TransactWriteItems` commit; retry only `TransactionConflict` cancellations, never the stale-plan or idempotency condition failures; inspect `CancellationReasons`).
-2. LocalStack smoke test + SAM API handlers (board, events, replan).
-3. Coordinator board (poll the API).
-4. Simulation endpoint / button, clean-clone test, final README + video.
-
-Known simplifications: local search is relocate-only (no swap / 2-opt); travel is haversine x detour, not routing; STOP_DONE completes all earlier stops in the run (stops are done in order); synthetic data uses approximate coordinates, verify before showing a map. See `docs/12-spec-amendments.md` for where this differs from docs 03 and 05.
+Known simplifications: local search is relocate-only (no swap / 2-opt); travel is haversine × detour, not road routing; `STOP_DONE` completes all earlier stops in the run; synthetic data uses approximate coordinates around Kolkata. See `docs/12-spec-amendments.md` for spec overrides.
 
 ## The product in one sentence
 
@@ -60,16 +53,42 @@ This demonstrates actual distributed-systems correctness around a useful plannin
 
 ## Quick start
 
-The source scaffold assumes **TypeScript + Node.js 22 + AWS SAM CLI + LocalStack**. It is deliberately small and does not pretend the application is complete.
+Requires **Node.js 22+**, **Docker**, and optionally **AWS SAM CLI** (for `sam build` / `sam local start-api`).
 
-1. Install Node.js 22, Docker, AWS SAM CLI, and LocalStack.
-2. Copy `.env.example` to `.env` and set the LocalStack endpoint and credentials required by your local setup.
-3. Install dependencies: `npm install`.
-4. Run unit tests: `npm test`.
-5. Build the Lambda package: `npm run build`.
-6. Start LocalStack, deploy the SAM template, seed synthetic data, and run the API locally. See `docs/09-build-order.md` before wiring the deployment commands; the exact LocalStack/SAM invocation depends on the LocalStack edition and your local configuration.
+### 1. Install, typecheck, and run unit tests + CLI demo (no Docker needed)
+```bash
+npm install
+npm run typecheck
+npm test
+npm run demo
+```
 
-The code scaffold currently includes domain contracts, a priority-heuristic helper, API/repair handler placeholders, and a test example. The actual greedy planner, persistence repository, idempotent event transaction, and conditional plan-commit implementation are still to be built. The first engineering milestone is **not** the UI: implement and test the pure planner, then implement stale-plan rejection.
+### 2. Start LocalStack DynamoDB & run real DynamoDB integration tests
+```bash
+docker compose up -d
+npm run test:dynamo
+npm run seed
+```
+
+### 3. Start the API (choose either Local Node Lambda Runner or SAM Local)
+- **Fast local HTTP adapter** (wraps `src/handlers/api.ts` against LocalStack on `http://localhost:3001`):
+  ```bash
+  npm run dev:api
+  ```
+- **AWS SAM Local** (builds with `esbuild` and starts API Gateway + Lambda on `http://localhost:3000`):
+  ```bash
+  npm run build
+  sam local start-api --env-vars infra/env.local.json
+  ```
+  *(If using SAM Local on port 3000, enter `http://localhost:3000` in the UI's API input or set `VITE_API_URL=http://localhost:3000`.)*
+
+### 4. Start the Coordinator Board UI
+```bash
+cd web
+npm install
+npm run dev
+```
+Open `http://localhost:5173` and click **Simulate the night** to watch the real mid-replan stale rejection, retry, commit, and diff.
 
 ## Repository map
 
