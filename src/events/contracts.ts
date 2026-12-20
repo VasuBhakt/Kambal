@@ -3,6 +3,7 @@ export type DomainEventType =
   | "VOLUNTEER_UNAVAILABLE"
   | "VOLUNTEER_AVAILABLE"
   | "STOP_DONE"
+  | "STOP_NOT_FOUND"
   | "STOCK_CHANGED";
 
 export interface DomainEvent<TPayload = Record<string, unknown>> {

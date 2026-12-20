@@ -375,7 +375,9 @@ export const planDispatch: Planner = (
     const depot = depotById.get(team.startDepotId);
     if (!depot) throw new Error(`Team ${team.teamId} references unknown depot ${team.startDepotId}`);
     const prev = prevRuns.get(team.teamId);
-    const done = (prev?.stops ?? []).filter((s) => s.status === "DONE").map((s) => ({ ...s }));
+    const done = (prev?.stops ?? [])
+      .filter((s) => s.status === "DONE" || s.status === "NOT_FOUND")
+      .map((s) => ({ ...s }));
     done.forEach((s) => taken.add(s.needId));
 
     let frozen: PlanningStop[] = [];

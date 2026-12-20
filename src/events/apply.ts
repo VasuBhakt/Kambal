@@ -69,6 +69,35 @@ export function applyEventToSnapshot(snap: PlanningSnapshot, ev: DomainEvent): M
       }
       return { status: "APPLIED" };
     }
+    case "STOP_NOT_FOUND": {
+      const stopId = ev.payload["stopId"];
+      const run = snap.previousPlan?.runs.find((r) => r.stops.some((s) => s.stopId === stopId));
+      if (!run) return { status: "IGNORED_STALE", reason: "stop not in current plan" };
+      const s = run.stops.find((st) => st.stopId === stopId)!;
+      if (s.status === "DONE" || s.status === "NOT_FOUND") {
+        return { status: "IGNORED_STALE", reason: "stop already finalized" };
+      }
+      const wasClaimed = s.status === "CLAIMED";
+      s.status = "NOT_FOUND";
+      const need = snap.needs.find((n) => n.needId === s.needId);
+      if (need) need.fulfillmentStatus = "EXPIRED";
+      if (wasClaimed) {
+        const depot = snap.depots.find((d) => d.depotId === run.depotId);
+        if (depot) {
+          const takeBack = Math.min(depot.reservedBlankets, s.blanketsToDeliver);
+          depot.reservedBlankets -= takeBack;
+          depot.availableBlankets += takeBack;
+        }
+        const remaining = run.stops.filter(
+          (st) => st.status === "OPEN" || st.status === "CLAIMED",
+        );
+        if (remaining.length === 0 || remaining.some((st) => st.status === "OPEN")) {
+          run.claimStatus = "OPEN";
+          delete run.claimId;
+        }
+      }
+      return { status: "APPLIED" };
+    }
     case "STOCK_CHANGED": {
       const depot = snap.depots.find((d) => d.depotId === ev.payload["depotId"]);
       const qty = ev.payload["availableBlankets"];

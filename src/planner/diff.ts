@@ -36,10 +36,12 @@ export function diffPlans(
   for (const [id, e] of n) {
     const before = p.get(id);
     if (!before) added.push(id);
-    else if (before.teamId !== e.teamId && before.status !== "DONE") moved.push(id);
+    else if (before.teamId !== e.teamId && before.status !== "DONE" && before.status !== "NOT_FOUND") {
+      moved.push(id);
+    }
   }
   for (const [id, e] of p) {
-    if (!n.has(id) && e.status !== "DONE") removed.push(id);
+    if (!n.has(id) && e.status !== "DONE" && e.status !== "NOT_FOUND") removed.push(id);
   }
 
   // Reordered: same team before and after, but relative order among common stops changed.

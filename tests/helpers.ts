@@ -33,7 +33,7 @@ export function assertFeasible(snap: PlanningSnapshot, plan: PlanCandidate, cfg:
   const claimedStockUsed = new Map<string, number>();
   for (const run of plan.runs) {
     const team = snap.teams.find((t) => t.teamId === run.teamId)!;
-    const pending = run.stops.filter((s) => s.status !== "DONE");
+    const pending = run.stops.filter((s) => s.status === "OPEN" || s.status === "CLAIMED");
     const load = pending.reduce((a, s) => a + s.blanketsToDeliver, 0);
     expect(load).toBeLessThanOrEqual(team.vehicleCapacityBlankets);
     for (const s of pending) {
