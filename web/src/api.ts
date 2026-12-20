@@ -203,7 +203,12 @@ export const api = {
     opId: string,
     event: {
       eventId: string;
-      type: "VOLUNTEER_UNAVAILABLE" | "VOLUNTEER_AVAILABLE" | "STOP_DONE" | "STOCK_CHANGED";
+      type:
+        | "VOLUNTEER_UNAVAILABLE"
+        | "VOLUNTEER_AVAILABLE"
+        | "STOP_DONE"
+        | "STOP_NOT_FOUND"
+        | "STOCK_CHANGED";
       payload: Record<string, unknown>;
       autoReplan?: boolean;
     },

@@ -110,6 +110,7 @@ export interface LogEntry {
     | "EVENT_APPLIED"
     | "EVENT_DUPLICATE"
     | "EVENT_IGNORED"
+    | "EVENT_PUBLISHED"
     | "PLAN_CANDIDATE"
     | "PLAN_REJECTED_STALE"
     | "PLAN_COMMITTED"

@@ -113,13 +113,13 @@ export function CityMap({
       const depotLL: L.LatLngExpression = [depot.location.lat, depot.location.lng];
 
       const doneLLs = run.stops
-        .filter((s) => s.status === "DONE")
+        .filter((s) => s.status === "DONE" || s.status === "NOT_FOUND")
         .map((s) => needMap.get(s.needId))
         .filter((n): n is BoardNeed => Boolean(n))
         .map((n): L.LatLngExpression => [n.location.lat, n.location.lng]);
 
       const openLLs = run.stops
-        .filter((s) => s.status !== "DONE")
+        .filter((s) => s.status === "OPEN" || s.status === "CLAIMED")
         .map((s) => needMap.get(s.needId))
         .filter((n): n is BoardNeed => Boolean(n))
         .map((n): L.LatLngExpression => [n.location.lat, n.location.lng]);

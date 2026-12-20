@@ -405,7 +405,12 @@ export function App() {
 
   const sendEvent = (
     message: string,
-    type: "VOLUNTEER_UNAVAILABLE" | "VOLUNTEER_AVAILABLE" | "STOP_DONE" | "STOCK_CHANGED",
+    type:
+      | "VOLUNTEER_UNAVAILABLE"
+      | "VOLUNTEER_AVAILABLE"
+      | "STOP_DONE"
+      | "STOP_NOT_FOUND"
+      | "STOCK_CHANGED",
     payload: Record<string, unknown>,
     autoReplan = true,
   ) =>
@@ -980,14 +985,16 @@ export function App() {
                     {board.teams.map((team) => {
                       const run = board.plan?.runs.find((r) => r.teamId === team.teamId);
                       const load = (run?.stops ?? [])
-                        .filter((s) => s.status !== "DONE")
+                        .filter((s) => s.status === "OPEN" || s.status === "CLAIMED")
                         .reduce((a, s) => a + s.blanketsToDeliver, 0);
                       const pct = Math.min(
                         100,
                         Math.round((load / Math.max(1, team.vehicleCapacityBlankets)) * 100),
                       );
                       const active = team.status === "AVAILABLE";
-                      const firstOpenIdx = (run?.stops ?? []).findIndex((s) => s.status !== "DONE");
+                      const firstOpenIdx = (run?.stops ?? []).findIndex(
+                        (s) => s.status === "OPEN" || s.status === "CLAIMED",
+                      );
 
                       return (
                         <div key={team.teamId} className="crew-box">
@@ -999,7 +1006,9 @@ export function App() {
                               </span>
                               {(() => {
                                 if (!active || !run) return null;
-                                const pending = run.stops.filter((s) => s.status !== "DONE");
+                                const pending = run.stops.filter(
+                                  (s) => s.status === "OPEN" || s.status === "CLAIMED",
+                                );
                                 if (pending.length === 0) return null;
                                 const claimed =
                                   run.claimStatus === "CLAIMED" ||
@@ -1023,7 +1032,10 @@ export function App() {
                                   .reduce((a, s) => a + s.blanketsToDeliver, 0);
                                 const isClaimed =
                                   run.claimStatus === "CLAIMED" ||
-                                  (run.stops.some((s) => s.status !== "DONE") && openQty === 0);
+                                  (run.stops.some(
+                                    (s) => s.status === "OPEN" || s.status === "CLAIMED",
+                                  ) &&
+                                    openQty === 0);
                                 if (isClaimed || openQty === 0) return null;
                                 return (
                                   <button
@@ -1090,7 +1102,8 @@ export function App() {
                               {depotName(team.startDepotId)}
                             </span>
                             <span>
-                              {run && run.stops.some((s) => s.status !== "DONE")
+                              {run &&
+                              run.stops.some((s) => s.status === "OPEN" || s.status === "CLAIMED")
                                 ? `~${run.estimatedTravelMinutes} min drive`
                                 : "Idle"}
                             </span>
@@ -1103,12 +1116,13 @@ export function App() {
                             <div className="journey">
                               {run.stops.map((s, idx) => {
                                 const isDone = s.status === "DONE";
-                                const isNext = !isDone && idx === firstOpenIdx;
+                                const isNotFound = s.status === "NOT_FOUND";
+                                const isNext = !isDone && !isNotFound && idx === firstOpenIdx;
                                 return (
                                   <div key={s.stopId} className="journey-stop">
                                     <span
                                       className={`journey-node ${
-                                        isDone ? "done" : isNext ? "next" : ""
+                                        isDone || isNotFound ? "done" : isNext ? "next" : ""
                                       }`}
                                     />
                                     <div>
@@ -1122,21 +1136,39 @@ export function App() {
                                     </div>
                                     {isDone ? (
                                       <span className="tag tag-good">✓ Delivered</span>
+                                    ) : isNotFound ? (
+                                      <span className="tag tag-warn">Not Found</span>
                                     ) : (
-                                      <button
-                                        type="button"
-                                        className="btn btn-sm"
-                                        disabled={busy}
-                                        onClick={() =>
-                                          sendEvent(
-                                            `Delivered ${s.blanketsToDeliver} blankets at ${labelFor(s.needId)}.`,
-                                            "STOP_DONE",
-                                            { stopId: s.stopId },
-                                          )
-                                        }
-                                      >
-                                        Mark Reached
-                                      </button>
+                                      <div style={{ display: "flex", gap: 6 }}>
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm"
+                                          disabled={busy}
+                                          onClick={() =>
+                                            sendEvent(
+                                              `Delivered ${s.blanketsToDeliver} blankets at ${labelFor(s.needId)}.`,
+                                              "STOP_DONE",
+                                              { stopId: s.stopId },
+                                            )
+                                          }
+                                        >
+                                          Mark Reached
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm"
+                                          disabled={busy}
+                                          onClick={() =>
+                                            sendEvent(
+                                              `Group not found at ${labelFor(s.needId)}; spot expired and routes updated.`,
+                                              "STOP_NOT_FOUND",
+                                              { stopId: s.stopId },
+                                            )
+                                          }
+                                        >
+                                          Not Found
+                                        </button>
+                                      </div>
                                     )}
                                   </div>
                                 );
@@ -1560,7 +1592,9 @@ export function App() {
                   </p>
                 );
               }
-              const pendingStops = run.stops.filter((s) => s.status !== "DONE");
+              const pendingStops = run.stops.filter(
+                (s) => s.status === "OPEN" || s.status === "CLAIMED",
+              );
               const openQty = run.stops
                 .filter((s) => s.status === "OPEN")
                 .reduce((a, s) => a + s.blanketsToDeliver, 0);
@@ -1608,9 +1642,10 @@ export function App() {
                   <div className="journey">
                   {run.stops.map((s) => {
                     const isDone = s.status === "DONE";
+                    const isNotFound = s.status === "NOT_FOUND";
                     return (
                       <div key={s.stopId} className="journey-stop">
-                        <span className={`journey-node ${isDone ? "done" : "next"}`} />
+                        <span className={`journey-node ${isDone || isNotFound ? "done" : "next"}`} />
                         <div>
                           <strong>
                             Stop {s.sequence}: {labelFor(s.needId)}
@@ -1621,22 +1656,41 @@ export function App() {
                         </div>
                         {isDone ? (
                           <span className="tag tag-good">✓ Delivered</span>
+                        ) : isNotFound ? (
+                          <span className="tag tag-warn">Not Found</span>
                         ) : (
-                          <button
-                            type="button"
-                            className="btn btn-warm btn-sm"
-                            disabled={busy}
-                            onClick={() =>
-                              sendEvent(
-                                `Marked ${labelFor(s.needId)} reached.`,
-                                "STOP_DONE",
-                                { stopId: s.stopId },
-                                crewAutoReplan,
-                              )
-                            }
-                          >
-                            Arrived &amp; Delivered
-                          </button>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            <button
+                              type="button"
+                              className="btn btn-warm btn-sm"
+                              disabled={busy}
+                              onClick={() =>
+                                sendEvent(
+                                  `Marked ${labelFor(s.needId)} reached.`,
+                                  "STOP_DONE",
+                                  { stopId: s.stopId },
+                                  crewAutoReplan,
+                                )
+                              }
+                            >
+                              Arrived &amp; Delivered
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busy}
+                              onClick={() =>
+                                sendEvent(
+                                  `Group not found at ${labelFor(s.needId)}; spot expired.`,
+                                  "STOP_NOT_FOUND",
+                                  { stopId: s.stopId },
+                                  crewAutoReplan,
+                                )
+                              }
+                            >
+                              Can&apos;t Find
+                            </button>
+                          </div>
                         )}
                       </div>
                     );
