@@ -19,6 +19,26 @@ export function applyEventToSnapshot(snap: PlanningSnapshot, ev: DomainEvent): M
         return { status: "IGNORED_STALE", reason: `team already ${target.toLowerCase()}` };
       }
       team.status = target;
+      if (target === "UNAVAILABLE") {
+        const run = snap.previousPlan?.runs.find((r) => r.teamId === team.teamId);
+        if (run) {
+          const depot = snap.depots.find((d) => d.depotId === run.depotId);
+          let released = 0;
+          for (const s of run.stops) {
+            if (s.status === "CLAIMED") {
+              s.status = "OPEN";
+              released += s.blanketsToDeliver;
+            }
+          }
+          run.claimStatus = "OPEN";
+          delete run.claimId;
+          if (depot && released > 0) {
+            const takeBack = Math.min(depot.reservedBlankets, released);
+            depot.reservedBlankets -= takeBack;
+            depot.availableBlankets += takeBack;
+          }
+        }
+      }
       return { status: "APPLIED" };
     }
     case "STOP_DONE": {
@@ -34,10 +54,18 @@ export function applyEventToSnapshot(snap: PlanningSnapshot, ev: DomainEvent): M
       for (let i = 0; i <= idx; i++) {
         const s = run.stops[i]!;
         if (s.status === "DONE") continue;
+        const wasClaimed = s.status === "CLAIMED";
         s.status = "DONE";
         const need = snap.needs.find((n) => n.needId === s.needId);
         if (need) need.fulfillmentStatus = "COMPLETED";
-        if (depot) depot.availableBlankets = Math.max(0, depot.availableBlankets - s.blanketsToDeliver);
+        if (depot) {
+          depot.onHandBlankets = Math.max(0, depot.onHandBlankets - s.blanketsToDeliver);
+          if (wasClaimed) {
+            depot.reservedBlankets = Math.max(0, depot.reservedBlankets - s.blanketsToDeliver);
+          } else {
+            depot.availableBlankets = Math.max(0, depot.availableBlankets - s.blanketsToDeliver);
+          }
+        }
       }
       return { status: "APPLIED" };
     }

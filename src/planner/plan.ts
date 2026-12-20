@@ -80,10 +80,14 @@ function withinShift(ctx: Ctx, team: VolunteerTeam, minutes: number): boolean {
   return ctx.asOfMs + minutes * 60_000 <= Date.parse(team.shiftEndsAt);
 }
 
+function unclaimedLoad(stops: PlanningStop[]): number {
+  return stops.reduce((a, s) => (s.status === "OPEN" ? a + s.blanketsToDeliver : a), 0);
+}
+
 function committedByDepot(runs: WorkRun[]): Map<string, number> {
   const m = new Map<string, number>();
   for (const r of runs) {
-    m.set(r.depot.depotId, (m.get(r.depot.depotId) ?? 0) + load(r.stops));
+    m.set(r.depot.depotId, (m.get(r.depot.depotId) ?? 0) + unclaimedLoad(r.stops));
   }
   return m;
 }
@@ -415,11 +419,33 @@ export const planDispatch: Planner = (
   for (const depot of snapshot.depots) {
     const sameDepot = runs.filter((r) => r.depot.depotId === depot.depotId);
     for (;;) {
-      const committed = sameDepot.reduce((a, r) => a + load(r.stops), 0);
+      const committed = sameDepot.reduce((a, r) => a + unclaimedLoad(r.stops), 0);
       if (committed <= depot.availableBlankets) break;
       let victim: { run: WorkRun; idx: number; prio: number } | null = null;
       for (const r of sameDepot) {
         for (let i = 0; i < r.frozen; i++) {
+          if (r.stops[i]!.status !== "OPEN") continue;
+          const prio = needById.get(r.stops[i]!.needId)?.priorityScore ?? 0;
+          if (!victim || prio < victim.prio) victim = { run: r, idx: i, prio };
+        }
+      }
+      if (!victim) break;
+      const [gone] = victim.run.stops.splice(victim.idx, 1);
+      victim.run.frozen -= 1;
+      taken.delete(gone!.needId);
+      released += 1;
+    }
+    for (;;) {
+      const claimedCommitted = sameDepot.reduce(
+        (a, r) =>
+          a + r.stops.reduce((sA, s) => (s.status === "CLAIMED" ? sA + s.blanketsToDeliver : sA), 0),
+        0,
+      );
+      if (claimedCommitted <= depot.reservedBlankets) break;
+      let victim: { run: WorkRun; idx: number; prio: number } | null = null;
+      for (const r of sameDepot) {
+        for (let i = 0; i < r.frozen; i++) {
+          if (r.stops[i]!.status !== "CLAIMED") continue;
           const prio = needById.get(r.stops[i]!.needId)?.priorityScore ?? 0;
           if (!victim || prio < victim.prio) victim = { run: r, idx: i, prio };
         }
@@ -473,10 +499,15 @@ export const planDispatch: Planner = (
   const plannedRuns: PlannedRun[] = runs.map((r) => {
     const minutes = routeMinutes(ctx, r, r.stops);
     const stops = [...r.done, ...r.stops].map((s, i) => ({ ...s, sequence: i + 1 }));
+    const hasPending = r.stops.length > 0;
+    const allClaimed = hasPending && r.stops.every((s) => s.status === "CLAIMED");
+    const prev = prevRuns.get(r.team.teamId);
     return {
       runId: `run_${r.team.teamId}`,
       teamId: r.team.teamId,
       depotId: r.depot.depotId,
+      claimStatus: allClaimed ? "CLAIMED" : "OPEN",
+      ...(allClaimed && prev?.claimId ? { claimId: prev.claimId } : {}),
       stops,
       estimatedTravelMinutes: Math.round(minutes * 10) / 10,
       estimatedFinishAt: new Date(ctx.asOfMs + minutes * 60_000).toISOString(),
