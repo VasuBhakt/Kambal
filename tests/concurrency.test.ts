@@ -189,4 +189,46 @@ describe("idempotent events", () => {
     });
     expect(res).toMatchObject({ status: "CONFLICT", code: "INSUFFICIENT_STOCK" });
   });
+
+  it("handles STOP_NOT_FOUND on a claimed stop by releasing stock without reducing on-hand inventory", async () => {
+    const store = fresh();
+    const { committed } = await replan(store, planDispatch, CFG);
+    const run = committed.runs.find((r) => r.stops.length > 0)!;
+    const stop0 = run.stops[0]!;
+    const runQty = run.stops.reduce((a, s) => a + s.blanketsToDeliver, 0);
+    const snap0 = await store.readSnapshot();
+    const depot0 = snap0.depots.find((d) => d.depotId === run.depotId)!;
+
+    await store.claimRun({
+      runId: run.runId,
+      claimId: "c_notfound_test",
+      expectedPlanVersion: committed.planVersion,
+    });
+
+    const applied = await store.applyEvent(ev("nf_1", "STOP_NOT_FOUND", { stopId: stop0.stopId }));
+    expect(applied.status).toBe("APPLIED");
+
+    // Duplicate STOP_NOT_FOUND is ignored cleanly by event idempotency
+    const dup = await store.applyEvent(ev("nf_1", "STOP_NOT_FOUND", { stopId: stop0.stopId }));
+    expect(dup.status).toBe("ALREADY_APPLIED");
+
+    const snapAfter = await store.readSnapshot();
+    const depotAfter = snapAfter.depots.find((d) => d.depotId === run.depotId)!;
+    expect(depotAfter.onHandBlankets).toBe(depot0.onHandBlankets);
+    expect(depotAfter.reservedBlankets).toBe(runQty - stop0.blanketsToDeliver);
+    expect(depotAfter.availableBlankets).toBe(
+      depot0.availableBlankets - runQty + stop0.blanketsToDeliver,
+    );
+    expect(snapAfter.needs.find((n) => n.needId === stop0.needId)?.fulfillmentStatus).toBe(
+      "EXPIRED",
+    );
+
+    const next = await replan(store, planDispatch, CFG);
+    const snapReplan = await store.readSnapshot();
+    assertFeasible(snapReplan, next.committed, CFG);
+    const keptStop = next.committed.runs
+      .find((r) => r.teamId === run.teamId)
+      ?.stops.find((s) => s.stopId === stop0.stopId);
+    expect(keptStop?.status).toBe("NOT_FOUND");
+  });
 });

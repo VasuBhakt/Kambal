@@ -387,4 +387,83 @@ describe("API router (board, simulation, events, reports, review, volunteer run)
       retryable: false,
     });
   });
+
+  it("handles STOP_NOT_FOUND and publishes OutreachStateChanged events on inline and asyncRepair routes", async () => {
+    const published: Array<{ eventId: string; type: string }> = [];
+    const { resolve, meta } = createTestHarness();
+    const metaWithBus = {
+      ...meta,
+      eventBusConfigured: true,
+      publishOutreachEvent: async (ev: { eventId: string; type: string }) => {
+        published.push({ eventId: ev.eventId, type: ev.type });
+        return { eventId: `eb_${ev.eventId}`, busName: "default" };
+      },
+    };
+
+    const initial = await routeApiRequest(
+      { method: "POST", path: `/operations/${OPERATION_ID}/plans`, rawBody: "{}" },
+      resolve,
+      metaWithBus,
+    );
+    const board0 = (
+      initial.body as { board: { plan: { runs: Array<{ stops: Array<{ stopId: string }> }> } } }
+    ).board;
+    const targetStopId = board0.plan.runs.find((r) => r.stops.length > 0)!.stops[0]!.stopId;
+
+    // Inline STOP_NOT_FOUND applies event AND emits EventBridge fanout
+    const nfRes = await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${OPERATION_ID}/events`,
+        rawBody: JSON.stringify({
+          eventId: "evt_nf_api_1",
+          type: "STOP_NOT_FOUND",
+          payload: { stopId: targetStopId },
+          autoReplan: true,
+        }),
+      },
+      resolve,
+      metaWithBus,
+    );
+    expect(nfRes.statusCode).toBe(200);
+    expect(published).toHaveLength(1);
+    expect(published[0]).toEqual({ eventId: "evt_nf_api_1", type: "STOP_NOT_FOUND" });
+    const nfBoard = (
+      nfRes.body as {
+        board: {
+          plan: { runs: Array<{ stops: Array<{ stopId: string; status: string }> }> };
+          log: Array<{ type: string }>;
+        };
+      }
+    ).board;
+    expect(
+      nfBoard.plan.runs.some((r) =>
+        r.stops.some((s) => s.stopId === targetStopId && s.status === "NOT_FOUND"),
+      ),
+    ).toBe(true);
+    expect(nfBoard.log.some((l) => l.type === "EVENT_PUBLISHED")).toBe(true);
+
+    // asyncRepair=true queues onto EventBridge (202) without mutating store synchronously
+    const asyncRes = await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${OPERATION_ID}/events`,
+        rawBody: JSON.stringify({
+          eventId: "evt_async_1",
+          type: "VOLUNTEER_UNAVAILABLE",
+          payload: { teamId: "team_2" },
+          asyncRepair: true,
+        }),
+      },
+      resolve,
+      metaWithBus,
+    );
+    expect(asyncRes.statusCode).toBe(202);
+    expect((asyncRes.body as { status: string }).status).toBe("QUEUED_FOR_REPAIR");
+    expect(published).toHaveLength(2);
+    const asyncBoard = (
+      asyncRes.body as { board: { teams: Array<{ teamId: string; status: string }> } }
+    ).board;
+    expect(asyncBoard.teams.find((t) => t.teamId === "team_2")?.status).toBe("AVAILABLE");
+  });
 });

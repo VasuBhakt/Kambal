@@ -1,5 +1,13 @@
+import { PutRuleCommand } from "@aws-sdk/client-eventbridge";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { DomainEvent } from "../src/events/contracts.js";
+import {
+  createEventBridgeClient,
+  EVENT_SOURCE,
+  OUTREACH_STATE_CHANGED,
+  publishOutreachStateChanged,
+} from "../src/events/eventbridge.js";
+import { handler as repairHandler } from "../src/handlers/repair.js";
 import { DEFAULT_PLANNER_CONFIG as CFG, planDispatch } from "../src/planner/plan.js";
 import { replan, StalePlanRetriesExhausted } from "../src/service/replan.js";
 import { buildSeedSnapshot, OPERATION_ID } from "../src/sim/seed.js";
@@ -245,6 +253,76 @@ describe.runIf(requireDynamo)(
       const depotUnavail = snapUnavail.depots.find((d) => d.depotId === run.depotId)!;
       expect(depotUnavail.reservedBlankets).toBe(0);
       expect(depotUnavail.availableBlankets).toBe(depotUnavail.onHandBlankets);
+    });
+
+    it("handles STOP_NOT_FOUND and publishes OutreachStateChanged to LocalStack EventBridge + repair handler", async () => {
+      process.env.KAMBAL_DYNAMODB_ENDPOINT = ENDPOINT;
+      process.env.KAMBAL_TABLE_NAME = TABLE;
+
+      const { store, opId } = await freshStore("eb_nf");
+      const planned = await replan(store, planDispatch, CFG);
+      const run = planned.committed.runs.find((r) => r.stops.length > 0)!;
+      const stop0 = run.stops[0]!;
+      const runQty = run.stops.reduce((a, s) => a + s.blanketsToDeliver, 0);
+      const snap0 = await store.readSnapshot();
+      const depot0 = snap0.depots.find((d) => d.depotId === run.depotId)!;
+
+      // Claim run first, then mark stop0 NOT_FOUND
+      await store.claimRun({
+        runId: run.runId,
+        claimId: `claim_nf_${Date.now()}`,
+        expectedPlanVersion: planned.committed.planVersion,
+      });
+
+      const nfEvent = ev(`evt_nf_${Date.now()}`, "STOP_NOT_FOUND", { stopId: stop0.stopId }, opId);
+      const applied = await store.applyEvent(nfEvent);
+      expect(applied.status).toBe("APPLIED");
+
+      const snapNf = await store.readSnapshot();
+      const depotNf = snapNf.depots.find((d) => d.depotId === run.depotId)!;
+      expect(depotNf.onHandBlankets).toBe(depot0.onHandBlankets);
+      expect(depotNf.reservedBlankets).toBe(runQty - stop0.blanketsToDeliver);
+      expect(depotNf.availableBlankets).toBe(
+        depot0.availableBlankets - runQty + stop0.blanketsToDeliver,
+      );
+      expect(snapNf.needs.find((n) => n.needId === stop0.needId)?.fulfillmentStatus).toBe(
+        "EXPIRED",
+      );
+
+      // Register EventBridge rule & publish OutreachStateChanged to LocalStack EventBridge
+      const eb = createEventBridgeClient({ endpoint: ENDPOINT });
+      await eb.send(
+        new PutRuleCommand({
+          Name: "kambal-outreach-repair-test",
+          EventBusName: "default",
+          EventPattern: JSON.stringify({
+            source: [EVENT_SOURCE],
+            "detail-type": [OUTREACH_STATE_CHANGED],
+          }),
+          State: "ENABLED",
+        }),
+      );
+
+      const repairEv = ev(
+        `evt_eb_repair_${Date.now()}`,
+        "VOLUNTEER_UNAVAILABLE",
+        { teamId: "team_2" },
+        opId,
+      );
+      const pub = await publishOutreachStateChanged(eb, repairEv, "default");
+      expect(pub.busName).toBe("default");
+      expect(pub.eventId).toBeTruthy();
+
+      const verBefore = (await store.readSnapshot()).currentPlanVersion;
+      await repairHandler({ detail: repairEv });
+      const snapAfter = await store.readSnapshot();
+      expect(snapAfter.teams.find((t) => t.teamId === "team_2")?.status).toBe("UNAVAILABLE");
+      expect(snapAfter.currentPlanVersion).toBeGreaterThan(verBefore);
+
+      // Replaying the same EventBridge event is idempotent and does not bump planVersion again
+      await repairHandler({ detail: repairEv });
+      const snapReplay = await store.readSnapshot();
+      expect(snapReplay.currentPlanVersion).toBe(snapAfter.currentPlanVersion);
     });
   },
 );
