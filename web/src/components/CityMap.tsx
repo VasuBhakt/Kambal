@@ -39,16 +39,18 @@ export function CityMap({
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
   const layerRef = useRef<L.LayerGroup | null>(null);
-  const fittedOpRef = useRef<string | null>(null);
+  const fittedKeyRef = useRef<string | null>(null);
+  const allPtsRef = useRef<L.LatLngExpression[]>([]);
   const onPickRef = useRef(onPickPoint);
   onPickRef.current = onPickPoint;
 
   // Initialize Leaflet map once
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
+    const initial = focusCenter ?? depots[0]?.location ?? needs[0]?.location ?? { lat: 20.5937, lng: 78.9629 };
     const map = L.map(containerRef.current, {
-      center: [22.56, 88.36],
-      zoom: 12,
+      center: [initial.lat, initial.lng],
+      zoom: focusCenter || depots[0] || needs[0] ? 12 : 5,
       zoomControl: true,
     });
     const layer = L.layerGroup().addTo(map);
@@ -190,24 +192,42 @@ export function CityMap({
         .addTo(layer);
     }
 
-    // Fit bounds once when switching operations (or when first depots/needs arrive)
+    // Fit bounds cleanly when operation, depots, or initial sightings change
     const pts: L.LatLngExpression[] = [
       ...depots.map((d): L.LatLngExpression => [d.location.lat, d.location.lng]),
       ...needs.map((n): L.LatLngExpression => [n.location.lat, n.location.lng]),
     ];
-    if (pts.length > 0 && fittedOpRef.current !== operationId) {
-      fittedOpRef.current = operationId;
+    allPtsRef.current = pts;
+    const fitKey = `${operationId}|${depots.map((d) => `${d.location.lat.toFixed(4)},${d.location.lng.toFixed(4)}`).join(";")}|${needs.length > 0 ? 1 : 0}`;
+    if (pts.length > 0 && fittedKeyRef.current !== fitKey) {
+      fittedKeyRef.current = fitKey;
+      map.invalidateSize();
       map.fitBounds(L.latLngBounds(pts), { padding: [36, 36], maxZoom: 14 });
     }
   }, [operationId, needs, depots, plan, selectedNeedId, pickedPoint, onSelectNeed]);
+
+  const handleRecenter = () => {
+    const map = mapRef.current;
+    const pts = allPtsRef.current;
+    if (!map || pts.length === 0) return;
+    map.invalidateSize();
+    map.fitBounds(L.latLngBounds(pts), { padding: [36, 36], maxZoom: 14 });
+  };
 
   return (
     <div className="card anim-in delay-1">
       <div className="card-head">
         <h3>{title}</h3>
-        <span className="tag">
-          <span className="beacon" /> {subtitle}
-        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <span className="tag">
+            <span className="beacon" /> {subtitle}
+          </span>
+          {(depots.length > 0 || needs.length > 0) && (
+            <button type="button" className="btn btn-sm" onClick={handleRecenter}>
+              ⌖ Fit
+            </button>
+          )}
+        </div>
       </div>
 
       <div

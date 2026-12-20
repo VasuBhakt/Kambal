@@ -286,10 +286,21 @@ export function App() {
   const switchOperation = (nextOpId: string) => {
     setOperationId(nextOpId);
     saveOperationId(nextOpId);
+    setBoard(null);
     setSimResult(null);
     setSelectedNeedId(null);
     setFlash(null);
   };
+
+  useEffect(() => {
+    const d0 = board?.depots[0];
+    if (!d0) return;
+    setLat(d0.location.lat);
+    setLng(d0.location.lng);
+    setReportFocus(d0.location);
+    setPlaceResults([]);
+    setAreaName("");
+  }, [board?.operationId]);
 
   const needLabelMap = useMemo(() => {
     const m = new Map<string, string>();
@@ -1278,7 +1289,7 @@ export function App() {
                 {/* Right Column */}
                 <div className="stack">
                   <CityMap
-                    operationId={operationId}
+                    operationId={board.operationId}
                     theme={theme}
                     needs={board.needs}
                     depots={board.depots}
@@ -1682,7 +1693,7 @@ export function App() {
             </section>
 
             <CityMap
-              operationId={operationId}
+              operationId={board.operationId}
               theme={theme}
               needs={board.needs}
               depots={board.depots}
