@@ -12,6 +12,7 @@ import type {
   VolunteerTeam,
 } from "../domain/types.js";
 import type { DomainEvent, DomainEventType } from "../events/contracts.js";
+import type { PublishOutreachEvent } from "../events/eventbridge.js";
 import { diffPlans } from "../planner/diff.js";
 import type { PlanDiff } from "../planner/contracts.js";
 import { DEFAULT_PLANNER_CONFIG, planDispatch } from "../planner/plan.js";
@@ -171,8 +172,10 @@ function parseBody(raw: string | null | undefined): Record<string, unknown> {
 export interface ApiMetaOptions {
   tableName?: string;
   endpointConfigured?: boolean;
+  eventBusConfigured?: boolean;
   listOperations?: () => Promise<OperationSummary[]>;
   createOperation?: (snapshot: PlanningSnapshot) => Promise<StoreHandle>;
+  publishOutreachEvent?: PublishOutreachEvent;
 }
 
 export async function routeApiRequest(
@@ -195,6 +198,7 @@ export async function routeApiRequest(
         status: "ok",
         tableName: meta.tableName ?? "in-memory",
         endpointConfigured: meta.endpointConfigured ?? false,
+        eventBusConfigured: meta.eventBusConfigured ?? Boolean(meta.publishOutreachEvent),
       },
     };
   }
@@ -393,13 +397,14 @@ export async function routeApiRequest(
       "VOLUNTEER_UNAVAILABLE",
       "VOLUNTEER_AVAILABLE",
       "STOP_DONE",
+      "STOP_NOT_FOUND",
       "STOCK_CHANGED",
     ];
     if (!eventId || !validTypes.includes(type)) {
       return apiError(
         400,
         "INVALID_EVENT",
-        "Event requires a non-empty eventId and valid type (VOLUNTEER_UNAVAILABLE, VOLUNTEER_AVAILABLE, STOP_DONE, STOCK_CHANGED).",
+        "Event requires a non-empty eventId and valid type (VOLUNTEER_UNAVAILABLE, VOLUNTEER_AVAILABLE, STOP_DONE, STOP_NOT_FOUND, STOCK_CHANGED).",
       );
     }
     const payload =
@@ -415,14 +420,50 @@ export async function routeApiRequest(
       payload,
     };
 
+    if (body.asyncRepair === true) {
+      if (!meta.publishOutreachEvent) {
+        return apiError(
+          501,
+          "EVENT_BUS_NOT_CONFIGURED",
+          "Asynchronous repair requires EventBridge publishing to be configured.",
+        );
+      }
+      const published = await meta.publishOutreachEvent(event);
+      await handle.store.appendLog(
+        "EVENT_PUBLISHED",
+        `${event.eventId} ${event.type} -> EventBridge bus ${published.busName}`,
+      );
+      return {
+        statusCode: 202,
+        body: {
+          status: "QUEUED_FOR_REPAIR",
+          published,
+          event,
+          board: await buildBoard(handle.store),
+        },
+      };
+    }
+
     const result = await handle.store.applyEvent(event);
     let replanOutcome = null;
     if (body.autoReplan === true && result.status === "APPLIED") {
       replanOutcome = await replan(handle.store, planDispatch, DEFAULT_PLANNER_CONFIG);
     }
+    let published = null;
+    if (result.status === "APPLIED" && meta.publishOutreachEvent) {
+      try {
+        published = await meta.publishOutreachEvent(event);
+        await handle.store.appendLog(
+          "EVENT_PUBLISHED",
+          `${event.eventId} ${event.type} -> EventBridge bus ${published.busName}`,
+        );
+      } catch (err) {
+        console.warn("Non-fatal EventBridge fanout failure:", err);
+      }
+    }
     return {
       statusCode: 200,
-      body: { result, replanOutcome, board: await buildBoard(handle.store) },
+      body: { result, replanOutcome, published, board: await buildBoard(handle.store) },
     };
   }
 

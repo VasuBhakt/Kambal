@@ -488,7 +488,7 @@ export class DynamoOperationStore implements OperationStore {
 
       // Ordinary mutations increment stateRevision UNCONDITIONALLY (ADD), never with expected-revision.
       const metaUpdate =
-        event.type === "STOP_DONE" || releasedClaimedRun
+        event.type === "STOP_DONE" || event.type === "STOP_NOT_FOUND" || releasedClaimedRun
           ? {
               Update: {
                 TableName: this.tableName,
@@ -609,6 +609,52 @@ export class DynamoOperationStore implements OperationStore {
             },
           });
         }
+      } else if (event.type === "STOP_NOT_FOUND") {
+        const updatedPlan = draft.previousPlan!;
+        const oldPlan = snap.previousPlan!;
+        domainUpdates.push({
+          Update: {
+            TableName: this.tableName,
+            Key: { PK: pk(this.operationId), SK: planSk(snap.currentPlanVersion) },
+            UpdateExpression: "SET runs = :runs",
+            ExpressionAttributeValues: { ":runs": updatedPlan.runs },
+          },
+        });
+
+        const stopId = event.payload["stopId"];
+        const runIdx = updatedPlan.runs.findIndex((r) =>
+          r.stops.some((s) => s.stopId === stopId),
+        );
+        const newRun = updatedPlan.runs[runIdx]!;
+        const oldRun = oldPlan.runs[runIdx]!;
+        const newStop = newRun.stops.find((s) => s.stopId === stopId)!;
+        const oldStop = oldRun.stops.find((s) => s.stopId === stopId)!;
+
+        domainUpdates.push({
+          Update: {
+            TableName: this.tableName,
+            Key: { PK: pk(this.operationId), SK: `NEED#${newStop.needId}` },
+            UpdateExpression: "SET fulfillmentStatus = :expired",
+            ExpressionAttributeValues: { ":expired": "EXPIRED" },
+          },
+        });
+
+        if (oldStop.status === "CLAIMED") {
+          const updatedDepot = draft.depots.find((d) => d.depotId === newRun.depotId);
+          if (updatedDepot) {
+            domainUpdates.push({
+              Update: {
+                TableName: this.tableName,
+                Key: { PK: pk(this.operationId), SK: `DEPOT#${updatedDepot.depotId}` },
+                UpdateExpression: "SET availableBlankets = :avail, reservedBlankets = :res",
+                ExpressionAttributeValues: {
+                  ":avail": updatedDepot.availableBlankets,
+                  ":res": updatedDepot.reservedBlankets,
+                },
+              },
+            });
+          }
+        }
       }
 
       try {
@@ -637,7 +683,7 @@ export class DynamoOperationStore implements OperationStore {
           }
           const hasTxConflict = reasons.some((r) => r.Code === "TransactionConflict");
           const planMovedUnderMutation =
-            (event.type === "STOP_DONE" || releasedClaimedRun) &&
+            (event.type === "STOP_DONE" || event.type === "STOP_NOT_FOUND" || releasedClaimedRun) &&
             reasons[1]?.Code === "ConditionalCheckFailed";
           if ((hasTxConflict || planMovedUnderMutation) && attempt < MAX_TX_CONFLICT_RETRIES) {
             await sleep(backoffMs(attempt));
