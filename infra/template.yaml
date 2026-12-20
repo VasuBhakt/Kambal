@@ -18,6 +18,8 @@ Globals:
         # Empty on real AWS. For LocalStack from inside a SAM container use
         # http://host.docker.internal:4566 (localhost would point at the container itself).
         KAMBAL_DYNAMODB_ENDPOINT: ''
+        KAMBAL_EVENTBRIDGE_ENDPOINT: ''
+        KAMBAL_EVENT_BUS_NAME: default
 
 Resources:
   KambalOperationsTable:
@@ -44,6 +46,8 @@ Resources:
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref KambalOperationsTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: default
       Events:
         Api:
           Type: Api
@@ -68,6 +72,8 @@ Resources:
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref KambalOperationsTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: default
       Events:
         OutreachStateChanged:
           Type: EventBridgeRule

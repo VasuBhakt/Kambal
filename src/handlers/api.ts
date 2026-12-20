@@ -1,5 +1,10 @@
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from "aws-lambda";
 import type { PlanningSnapshot } from "../domain/types.js";
+import {
+  createEventBridgeClient,
+  publishOutreachStateChanged,
+  type PublishOutreachEvent,
+} from "../events/eventbridge.js";
 import { routeApiRequest, type ResolveStore } from "../service/board.js";
 import { buildSeedSnapshot, OPERATION_ID } from "../sim/seed.js";
 import {
@@ -31,6 +36,18 @@ function getClients() {
 
 function getEndpointConfigured(): boolean {
   return Boolean(process.env.KAMBAL_DYNAMODB_ENDPOINT || process.env.DYNAMODB_ENDPOINT);
+}
+
+let cachedEbClient: ReturnType<typeof createEventBridgeClient> | null = null;
+function getEventBusPublisher(): PublishOutreachEvent | undefined {
+  const configured = Boolean(
+    process.env.KAMBAL_EVENT_BUS_NAME || process.env.KAMBAL_EVENTBRIDGE_ENDPOINT,
+  );
+  if (!configured) return undefined;
+  return async (event) => {
+    if (!cachedEbClient) cachedEbClient = createEventBridgeClient();
+    return publishOutreachStateChanged(cachedEbClient, event, process.env.KAMBAL_EVENT_BUS_NAME || "default");
+  };
 }
 
 let tableReadyPromise: Promise<void> | null = null;
@@ -111,8 +128,12 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
       {
         tableName: TABLE_NAME,
         endpointConfigured: getEndpointConfigured(),
+        eventBusConfigured: Boolean(
+          process.env.KAMBAL_EVENT_BUS_NAME || process.env.KAMBAL_EVENTBRIDGE_ENDPOINT,
+        ),
         listOperations,
         createOperation,
+        publishOutreachEvent: getEventBusPublisher(),
       },
     );
 

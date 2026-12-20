@@ -7,6 +7,9 @@ const PORT = Number(process.env.PORT || 3001);
 if (!process.env.KAMBAL_DYNAMODB_ENDPOINT && !process.env.DYNAMODB_ENDPOINT) {
   process.env.KAMBAL_DYNAMODB_ENDPOINT = "http://localhost:4566";
 }
+if (!process.env.KAMBAL_EVENT_BUS_NAME) {
+  process.env.KAMBAL_EVENT_BUS_NAME = "default";
+}
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
