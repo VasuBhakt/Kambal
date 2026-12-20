@@ -5,7 +5,9 @@ import {
   publishOutreachStateChanged,
   type PublishOutreachEvent,
 } from "../events/eventbridge.js";
+import { DEFAULT_PLANNER_CONFIG, planDispatch } from "../planner/plan.js";
 import { routeApiRequest, type ResolveStore } from "../service/board.js";
+import { replan } from "../service/replan.js";
 import { buildSeedSnapshot, OPERATION_ID } from "../sim/seed.js";
 import {
   createDynamoClients,
@@ -87,6 +89,7 @@ const resolveDynamoStore: ResolveStore = async (operationId, opts) => {
   if (!(await store.exists())) {
     if (!opts?.allowAutoSeed) return null;
     await reset();
+    await replan(store, planDispatch, DEFAULT_PLANNER_CONFIG);
   }
 
   return { store, reset };
