@@ -8,6 +8,8 @@ import {
   reverseGeocode,
   saveApiBase,
   saveOperationId,
+  searchPlaces,
+  type PlaceSuggestion,
 } from "./api";
 import { CityMap } from "./components/CityMap";
 import type {
@@ -192,6 +194,7 @@ export function App() {
   // Report Sighting tab
   const [subKey, setSubKey] = useState(() => `sub_${Date.now()}`);
   const [placeQuery, setPlaceQuery] = useState("");
+  const [placeResults, setPlaceResults] = useState<PlaceSuggestion[]>([]);
   const [areaName, setAreaName] = useState("");
   const [lat, setLat] = useState(22.5646);
   const [lng, setLng] = useState(88.3515);
@@ -203,29 +206,30 @@ export function App() {
 
   // Setup Network tab — New City Network wizard
   const [newOpName, setNewOpName] = useState("Winter Outreach Shift");
-  const [newCity, setNewCity] = useState("New Delhi");
-  const [setupFocus, setSetupFocus] = useState<GeoPoint | null>({ lat: 28.6139, lng: 77.209 });
-  const [pickedSetupPt, setPickedSetupPt] = useState<GeoPoint>({ lat: 28.6315, lng: 77.2167 });
-  const [draftDepotName, setDraftDepotName] = useState("Central Relief Hub");
+  const [newCity, setNewCity] = useState("Bengaluru");
+  const [setupFocus, setSetupFocus] = useState<GeoPoint | null>({ lat: 12.9716, lng: 77.5946 });
+  const [pickedSetupPt, setPickedSetupPt] = useState<GeoPoint>({ lat: 12.9716, lng: 77.5946 });
+  const [depotQuery, setDepotQuery] = useState("");
+  const [depotResults, setDepotResults] = useState<PlaceSuggestion[]>([]);
+  const [draftDepotName, setDraftDepotName] = useState("");
   const [draftDepotStock, setDraftDepotStock] = useState(24);
   const [draftDepots, setDraftDepots] = useState<
     Array<{ name: string; location: GeoPoint; availableBlankets: number }>
-  >([
-    {
-      name: "Connaught Place Depot",
-      location: { lat: 28.6315, lng: 77.2167 },
-      availableBlankets: 24,
-    },
-  ]);
-  const [draftTeamName, setDraftTeamName] = useState("Van 1");
+  >([]);
+  const [draftTeamName, setDraftTeamName] = useState("Outreach Van 1");
   const [draftTeamCap, setDraftTeamCap] = useState(10);
   const [draftTeamShiftHrs, setDraftTeamShiftHrs] = useState(6);
   const [draftTeamDepotIdx, setDraftTeamDepotIdx] = useState(0);
   const [draftTeams, setDraftTeams] = useState<
     Array<{ name: string; depotIdx: number; vehicleCapacityBlankets: number; shiftHours: number }>
-  >([{ name: "Delhi Van 1", depotIdx: 0, vehicleCapacityBlankets: 12, shiftHours: 6 }]);
+  >([{ name: "Outreach Van 1", depotIdx: 0, vehicleCapacityBlankets: 12, shiftHours: 6 }]);
 
-  // Expand current network forms
+  // Inline expand network on Live Dispatch
+  const [showAddCrew, setShowAddCrew] = useState(false);
+  const [showAddDepot, setShowAddDepot] = useState(false);
+  const [addDepotQuery, setAddDepotQuery] = useState("");
+  const [addDepotResults, setAddDepotResults] = useState<PlaceSuggestion[]>([]);
+  const [addDepotPoint, setAddDepotPoint] = useState<GeoPoint | null>(null);
   const [addDepotName, setAddDepotName] = useState("");
   const [addDepotStock, setAddDepotStock] = useState(15);
   const [addTeamName, setAddTeamName] = useState("");
@@ -406,27 +410,73 @@ export function App() {
     });
 
   const handleGeocodeSighting = async () => {
-    const found = await geocodePlace(
-      board?.city && !placeQuery.includes(",") ? `${placeQuery}, ${board.city}` : placeQuery,
-    );
-    if (!found) {
-      setError(`Could not find "${placeQuery}" on OpenStreetMap. Click the map directly or enter lat/lng.`);
+    const results = await searchPlaces(placeQuery, board?.city);
+    if (results.length === 0) {
+      setPlaceResults([]);
+      setError(
+        `Could not find "${placeQuery}" on OpenStreetMap. Click the map directly or enter lat/lng.`,
+      );
       return;
     }
     setError(null);
-    setLat(Number(found.lat.toFixed(5)));
-    setLng(Number(found.lng.toFixed(5)));
-    setReportFocus({ lat: found.lat, lng: found.lng });
-    if (!areaName.trim()) {
-      setAreaName(placeQuery.trim());
-    }
+    setPlaceResults(results);
+    const first = results[0]!;
+    setLat(first.lat);
+    setLng(first.lng);
+    setReportFocus({ lat: first.lat, lng: first.lng });
+    setAreaName(first.shortName);
+  };
+
+  const handleSelectSightingPlace = (p: PlaceSuggestion) => {
+    setLat(p.lat);
+    setLng(p.lng);
+    setReportFocus({ lat: p.lat, lng: p.lng });
+    setAreaName(p.shortName);
+    setPlaceResults([]);
   };
 
   const handlePickSightingOnMap = async (pt: GeoPoint) => {
     setLat(pt.lat);
     setLng(pt.lng);
+    setPlaceResults([]);
     const guessed = await reverseGeocode(pt.lat, pt.lng);
     if (guessed) setAreaName(guessed);
+  };
+
+  const handleSearchDepotAddress = async () => {
+    const results = await searchPlaces(depotQuery, newCity);
+    if (results.length === 0) {
+      setDepotResults([]);
+      setError(`Could not find "${depotQuery}" in ${newCity}. Click the map directly.`);
+      return;
+    }
+    setError(null);
+    setDepotResults(results);
+    const first = results[0]!;
+    const pt = { lat: first.lat, lng: first.lng };
+    setSetupFocus(pt);
+    setPickedSetupPt(pt);
+    setDraftDepotName(first.shortName);
+    if (!addDepotName.trim()) setAddDepotName(first.shortName);
+  };
+
+  const handleSelectDepotPlace = (p: PlaceSuggestion) => {
+    const pt = { lat: p.lat, lng: p.lng };
+    setSetupFocus(pt);
+    setPickedSetupPt(pt);
+    setDraftDepotName(p.shortName);
+    setAddDepotName(p.shortName);
+    setDepotResults([]);
+  };
+
+  const handlePickSetupOnMap = async (pt: GeoPoint) => {
+    setPickedSetupPt(pt);
+    setDepotResults([]);
+    const guessed = await reverseGeocode(pt.lat, pt.lng);
+    if (guessed) {
+      setDraftDepotName(guessed);
+      if (!addDepotName.trim()) setAddDepotName(guessed);
+    }
   };
 
   const handleReportSubmit = async (reuseKey: boolean) => {
@@ -475,15 +525,31 @@ export function App() {
     setPickedSetupPt(pt);
   };
 
-  const handleCreateOperation = () =>
-    act(`Created "${newOpName}" in ${newCity}.`, async () => {
+  const handleCreateOperation = () => {
+    const depotsToUse =
+      draftDepots.length > 0
+        ? draftDepots
+        : draftDepotName.trim()
+          ? [
+              {
+                name: draftDepotName.trim(),
+                location: pickedSetupPt,
+                availableBlankets: draftDepotStock,
+              },
+            ]
+          : [];
+    if (depotsToUse.length === 0) {
+      setError("Search an address or click the map and add at least 1 depot first.");
+      return;
+    }
+    return act(`Created "${newOpName}" in ${newCity}.`, async () => {
       const res = await api.createOperation(apiBase, {
         operationName: newOpName.trim() || "Winter Outreach",
         city: newCity.trim() || "Custom City",
-        depots: draftDepots,
+        depots: depotsToUse,
         teams: draftTeams.map((t) => ({
           name: t.name,
-          startDepotId: `depot_${t.depotIdx + 1}`,
+          startDepotId: `depot_${Math.min(t.depotIdx, depotsToUse.length - 1) + 1}`,
           vehicleCapacityBlankets: t.vehicleCapacityBlankets,
           shiftHours: t.shiftHours,
         })),
@@ -493,21 +559,41 @@ export function App() {
       setBoard(res.board);
       setTab("dispatch");
     });
+  };
+
+  const handleSearchCurrentDepot = async () => {
+    const results = await searchPlaces(addDepotQuery, board?.city);
+    if (results.length === 0) {
+      setAddDepotResults([]);
+      setError(`Could not find "${addDepotQuery}" in ${board?.city ?? "city"}.`);
+      return;
+    }
+    setError(null);
+    setAddDepotResults(results);
+    const first = results[0]!;
+    setAddDepotPoint({ lat: first.lat, lng: first.lng });
+    if (!addDepotName.trim()) setAddDepotName(first.shortName);
+  };
 
   const handleAddDepotToCurrent = () => {
-    if (!addDepotName.trim()) {
-      setError("Enter a depot name first.");
+    const loc = addDepotPoint ?? board?.depots[0]?.location;
+    if (!addDepotName.trim() || !loc) {
+      setError("Search an address and enter a depot name first.");
       return;
     }
     return act(`Added depot "${addDepotName.trim()}" and updated routes.`, async () => {
       const res = await api.addDepot(apiBase, operationId, {
         name: addDepotName.trim(),
-        location: pickedSetupPt,
+        location: loc,
         availableBlankets: addDepotStock,
         autoReplan: true,
       });
       setBoard(res.board);
       setAddDepotName("");
+      setAddDepotQuery("");
+      setAddDepotResults([]);
+      setAddDepotPoint(null);
+      setShowAddDepot(false);
     });
   };
 
@@ -526,6 +612,7 @@ export function App() {
       });
       setBoard(res.board);
       setAddTeamName("");
+      setShowAddCrew(false);
     });
   };
 
@@ -794,11 +881,72 @@ export function App() {
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => setTab("setup")}
+                        onClick={() => setShowAddCrew((v) => !v)}
                       >
-                        + Add Crew / Depot
+                        {showAddCrew ? "Close" : "+ Add Crew"}
                       </button>
                     </div>
+
+                    {showAddCrew && (
+                      <div className="crew-box anim-in" style={{ marginBottom: 12 }}>
+                        <strong style={{ fontSize: 13, display: "block", marginBottom: 8 }}>
+                          Add Crew to {board.operationName}
+                        </strong>
+                        <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr 0.6fr auto", gap: 6 }}>
+                          <input
+                            placeholder="Crew name"
+                            value={addTeamName}
+                            onChange={(e) => setAddTeamName(e.target.value)}
+                            style={{
+                              background: "var(--surface-solid)",
+                              border: "1px solid var(--line-strong)",
+                              color: "var(--ink)",
+                              padding: "6px 8px",
+                              borderRadius: 8,
+                            }}
+                          />
+                          <select
+                            value={addTeamDepot}
+                            onChange={(e) => setAddTeamDepot(e.target.value)}
+                            style={{
+                              background: "var(--surface-solid)",
+                              border: "1px solid var(--line-strong)",
+                              color: "var(--ink)",
+                              padding: "6px 8px",
+                              borderRadius: 8,
+                            }}
+                          >
+                            {board.depots.map((d) => (
+                              <option key={d.depotId} value={d.depotId}>
+                                {depotName(d.depotId)}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="number"
+                            min={1}
+                            value={addTeamCap}
+                            onChange={(e) => setAddTeamCap(Number(e.target.value))}
+                            title="Blanket capacity"
+                            style={{
+                              background: "var(--surface-solid)",
+                              border: "1px solid var(--line-strong)",
+                              color: "var(--ink)",
+                              padding: "6px 8px",
+                              borderRadius: 8,
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-warm"
+                            disabled={busy}
+                            onClick={handleAddTeamToCurrent}
+                          >
+                            Add
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {board.teams.map((team) => {
                       const run = board.plan?.runs.find((r) => r.teamId === team.teamId);
@@ -935,8 +1083,101 @@ export function App() {
                   <section className="card">
                     <div className="card-head">
                       <h3>Supplies at Depots</h3>
-                      <span className="tag">Shared stock</span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setShowAddDepot((v) => !v)}
+                      >
+                        {showAddDepot ? "Close" : "+ Add Depot"}
+                      </button>
                     </div>
+
+                    {showAddDepot && (
+                      <div className="crew-box anim-in" style={{ marginBottom: 12 }}>
+                        <strong style={{ fontSize: 13, display: "block", marginBottom: 8 }}>
+                          Add Depot in {board.city}
+                        </strong>
+                        <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+                          <input
+                            placeholder={`Search address in ${board.city}...`}
+                            value={addDepotQuery}
+                            onChange={(e) => setAddDepotQuery(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleSearchCurrentDepot();
+                              }
+                            }}
+                            style={{
+                              flex: 1,
+                              background: "var(--surface-solid)",
+                              border: "1px solid var(--line-strong)",
+                              color: "var(--ink)",
+                              padding: "6px 8px",
+                              borderRadius: 8,
+                            }}
+                          />
+                          <button type="button" className="btn btn-sm" onClick={handleSearchCurrentDepot}>
+                            Find
+                          </button>
+                        </div>
+                        {addDepotResults.length > 0 && (
+                          <div className="addr-results" style={{ marginBottom: 8 }}>
+                            {addDepotResults.map((p, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                className="addr-item"
+                                onClick={() => {
+                                  setAddDepotPoint({ lat: p.lat, lng: p.lng });
+                                  setAddDepotName(p.shortName);
+                                  setAddDepotResults([]);
+                                }}
+                              >
+                                <strong>{p.shortName}</strong>
+                                <small>{p.displayName}</small>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <div style={{ display: "grid", gridTemplateColumns: "1.4fr 0.7fr auto", gap: 6 }}>
+                          <input
+                            placeholder="Depot name"
+                            value={addDepotName}
+                            onChange={(e) => setAddDepotName(e.target.value)}
+                            style={{
+                              background: "var(--surface-solid)",
+                              border: "1px solid var(--line-strong)",
+                              color: "var(--ink)",
+                              padding: "6px 8px",
+                              borderRadius: 8,
+                            }}
+                          />
+                          <input
+                            type="number"
+                            min={0}
+                            value={addDepotStock}
+                            onChange={(e) => setAddDepotStock(Number(e.target.value))}
+                            title="Initial blankets"
+                            style={{
+                              background: "var(--surface-solid)",
+                              border: "1px solid var(--line-strong)",
+                              color: "var(--ink)",
+                              padding: "6px 8px",
+                              borderRadius: 8,
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-warm"
+                            disabled={busy}
+                            onClick={handleAddDepotToCurrent}
+                          >
+                            Save
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     <div className="depot-grid">
                       {board.depots.map((d) => (
                         <div key={d.depotId} className="depot-item">
@@ -1298,17 +1539,38 @@ export function App() {
               </div>
 
               <div className="field">
-                <label>Search any street, station, or area (OpenStreetMap)</label>
+                <label>Search address, station, or area (OpenStreetMap)</label>
                 <div style={{ display: "flex", gap: 8 }}>
                   <input
                     value={placeQuery}
-                    placeholder={`e.g. Connaught Place, ${board.city}`}
+                    placeholder={`e.g. Majestic, ${board.city} or Whitefield`}
                     onChange={(e) => setPlaceQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleGeocodeSighting();
+                      }
+                    }}
                   />
                   <button type="button" className="btn" onClick={handleGeocodeSighting}>
                     Find on Map
                   </button>
                 </div>
+                {placeResults.length > 0 && (
+                  <div className="addr-results">
+                    {placeResults.map((p, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        className="addr-item"
+                        onClick={() => handleSelectSightingPlace(p)}
+                      >
+                        <strong>{p.shortName}</strong>
+                        <small>{p.displayName}</small>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="field">
@@ -1474,8 +1736,47 @@ export function App() {
                   }}
                 >
                   <strong style={{ fontSize: 13.5 }}>
-                    Depots ({draftDepots.length}) — click the map on the right to pick coordinates
+                    Depots ({draftDepots.length}) — search an address or click the map
                   </strong>
+                  <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                    <input
+                      placeholder={`Search depot address in ${newCity} (e.g. Whitefield, Majestic)...`}
+                      value={depotQuery}
+                      onChange={(e) => setDepotQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSearchDepotAddress();
+                        }
+                      }}
+                      style={{
+                        flex: 1,
+                        background: "var(--ground)",
+                        border: "1px solid var(--line-strong)",
+                        color: "var(--ink)",
+                        padding: "7px 10px",
+                        borderRadius: 8,
+                      }}
+                    />
+                    <button type="button" className="btn btn-sm" onClick={handleSearchDepotAddress}>
+                      Find Address
+                    </button>
+                  </div>
+                  {depotResults.length > 0 && (
+                    <div className="addr-results">
+                      {depotResults.map((p, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          className="addr-item"
+                          onClick={() => handleSelectDepotPlace(p)}
+                        >
+                          <strong>{p.shortName}</strong>
+                          <small>{p.displayName}</small>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <div
                     style={{
                       display: "grid",
@@ -1538,17 +1839,15 @@ export function App() {
                         <strong>{d.name}</strong> · {d.availableBlankets} blankets (
                         {d.location.lat.toFixed(3)}, {d.location.lng.toFixed(3)})
                       </span>
-                      {draftDepots.length > 1 && (
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() =>
-                            setDraftDepots((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                        >
-                          Remove
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() =>
+                          setDraftDepots((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                      >
+                        Remove
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -1674,73 +1973,6 @@ export function App() {
                   </button>
                 </div>
               </section>
-
-              {board && (
-                <section className="card">
-                  <div className="card-head">
-                    <h3>Expand Current Network ({board.operationName})</h3>
-                  </div>
-                  <div className="field">
-                    <label>Add Depot at pinned map coords ({pickedSetupPt.lat.toFixed(4)}, {pickedSetupPt.lng.toFixed(4)})</label>
-                    <div style={{ display: "grid", gridTemplateColumns: "1.4fr 0.7fr auto", gap: 8 }}>
-                      <input
-                        placeholder="New depot name"
-                        value={addDepotName}
-                        onChange={(e) => setAddDepotName(e.target.value)}
-                      />
-                      <input
-                        type="number"
-                        min={0}
-                        value={addDepotStock}
-                        onChange={(e) => setAddDepotStock(Number(e.target.value))}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-warm"
-                        disabled={busy}
-                        onClick={handleAddDepotToCurrent}
-                      >
-                        + Add Depot
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="field" style={{ marginBottom: 0 }}>
-                    <label>Add Volunteer Crew to {board.operationName}</label>
-                    <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr 0.6fr auto", gap: 8 }}>
-                      <input
-                        placeholder="Crew name"
-                        value={addTeamName}
-                        onChange={(e) => setAddTeamName(e.target.value)}
-                      />
-                      <select
-                        value={addTeamDepot}
-                        onChange={(e) => setAddTeamDepot(e.target.value)}
-                      >
-                        {board.depots.map((d) => (
-                          <option key={d.depotId} value={d.depotId}>
-                            {depotName(d.depotId)}
-                          </option>
-                        ))}
-                      </select>
-                      <input
-                        type="number"
-                        min={1}
-                        value={addTeamCap}
-                        onChange={(e) => setAddTeamCap(Number(e.target.value))}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-warm"
-                        disabled={busy}
-                        onClick={handleAddTeamToCurrent}
-                      >
-                        + Add Crew
-                      </button>
-                    </div>
-                  </div>
-                </section>
-              )}
             </div>
 
             <CityMap
@@ -1758,7 +1990,7 @@ export function App() {
               plan={null}
               selectedNeedId={null}
               pickedPoint={pickedSetupPt}
-              onPickPoint={setPickedSetupPt}
+              onPickPoint={handlePickSetupOnMap}
               focusCenter={setupFocus}
               height={500}
               title="Click Map to Place Depots"

@@ -62,23 +62,59 @@ async function req<T>(base: string, path: string, init?: RequestInit): Promise<T
   return data as T;
 }
 
+export interface PlaceSuggestion {
+  lat: number;
+  lng: number;
+  shortName: string;
+  displayName: string;
+}
+
+export async function searchPlaces(
+  query: string,
+  cityBias?: string,
+): Promise<PlaceSuggestion[]> {
+  const raw = query.trim();
+  if (!raw) return [];
+  const fullQuery =
+    cityBias && !raw.toLowerCase().includes(cityBias.toLowerCase()) && !raw.includes(",")
+      ? `${raw}, ${cityBias}`
+      : raw;
+  const res = await fetch(
+    `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=5&q=${encodeURIComponent(fullQuery)}`,
+  );
+  if (!res.ok) return [];
+  const rows = (await res.json()) as Array<{
+    lat: string;
+    lon: string;
+    name?: string;
+    display_name: string;
+    address?: {
+      neighbourhood?: string;
+      suburb?: string;
+      road?: string;
+      city_district?: string;
+      city?: string;
+    };
+  }>;
+  return rows.map((r) => ({
+    lat: Number(Number(r.lat).toFixed(5)),
+    lng: Number(Number(r.lon).toFixed(5)),
+    shortName:
+      r.name ||
+      r.address?.neighbourhood ||
+      r.address?.suburb ||
+      r.address?.road ||
+      r.display_name.split(",")[0]!.trim(),
+    displayName: r.display_name,
+  }));
+}
+
 export async function geocodePlace(
   query: string,
 ): Promise<{ lat: number; lng: number; displayName: string } | null> {
-  const q = query.trim();
-  if (!q) return null;
-  const res = await fetch(
-    `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`,
-  );
-  if (!res.ok) return null;
-  const rows = (await res.json()) as Array<{ lat: string; lon: string; display_name: string }>;
-  const first = rows[0];
-  if (!first) return null;
-  return {
-    lat: Number(first.lat),
-    lng: Number(first.lon),
-    displayName: first.display_name,
-  };
+  const results = await searchPlaces(query);
+  const first = results[0];
+  return first ? { lat: first.lat, lng: first.lng, displayName: first.displayName } : null;
 }
 
 export async function reverseGeocode(lat: number, lng: number): Promise<string | null> {

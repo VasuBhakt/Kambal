@@ -910,6 +910,10 @@ body {
   border: 1px solid var(--line);
 }
 
+:root[data-theme="dark"] .leaflet-tile-pane {
+  filter: invert(96%) hue-rotate(192deg) brightness(86%) contrast(95%) saturate(75%);
+}
+
 .depot-pin-box {
   width: 26px;
   height: 26px;
@@ -934,6 +938,43 @@ body {
   font-size: 13px;
   font-weight: 500;
   max-width: 210px;
+}
+
+.addr-results {
+  margin-top: 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface-solid);
+  overflow: hidden;
+}
+
+.addr-item {
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  padding: 8px 11px;
+  font-family: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  display: block;
+}
+
+.addr-item:last-child {
+  border-bottom: 0;
+}
+
+.addr-item:hover {
+  background: var(--accent-soft);
+}
+
+.addr-item small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  margin-top: 1px;
 }
 
 .footnote {

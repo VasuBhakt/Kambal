@@ -61,7 +61,13 @@ export function CityMap({
     mapRef.current = map;
     layerRef.current = layer;
 
+    const timer = window.setTimeout(() => map.invalidateSize(), 120);
+    const ro = new ResizeObserver(() => map.invalidateSize());
+    ro.observe(containerRef.current);
+
     return () => {
+      window.clearTimeout(timer);
+      ro.disconnect();
       map.remove();
       mapRef.current = null;
       tileRef.current = null;
@@ -69,22 +75,15 @@ export function CityMap({
     };
   }, []);
 
-  // Swap CartoDB street tiles for light vs dark theme
+  // Load standard OpenStreetMap street tiles (zero API key required)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
-    if (tileRef.current) {
-      map.removeLayer(tileRef.current);
-    }
-    const url =
-      theme === "dark"
-        ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-        : "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png";
-    tileRef.current = L.tileLayer(url, {
-      attribution: "&copy; OpenStreetMap &copy; CARTO",
+    if (!map || tileRef.current) return;
+    tileRef.current = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "&copy; OpenStreetMap contributors",
       maxZoom: 19,
     }).addTo(map);
-  }, [theme]);
+  }, []);
 
   // Center explicitly when user searches a city/place
   useEffect(() => {
