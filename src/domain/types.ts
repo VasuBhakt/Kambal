@@ -63,6 +63,7 @@ export interface Need {
 export interface Depot {
   depotId: string;
   operationId: string;
+  name?: string;
   location: GeoPoint;
   onHandBlankets: number;
   /** Unused in the MVP (run-claim reservations were cut); kept for forward compatibility. */
@@ -74,6 +75,7 @@ export interface Depot {
 export interface VolunteerTeam {
   teamId: string;
   operationId: string;
+  name?: string;
   startDepotId: string;
   vehicleCapacityBlankets: number;
   shiftEndsAt: string;
@@ -129,6 +131,9 @@ export interface PlanCandidate {
 
 export interface PlanningSnapshot {
   operationId: string;
+  operationName?: string;
+  city?: string;
+  isDemo?: boolean;
   /** Simulated or real "now" (ISO). The planner never reads the wall clock. */
   asOf: string;
   stateRevision: number;

@@ -1,10 +1,12 @@
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from "aws-lambda";
+import type { PlanningSnapshot } from "../domain/types.js";
 import { routeApiRequest, type ResolveStore } from "../service/board.js";
-import { buildSeedSnapshot } from "../sim/seed.js";
+import { buildSeedSnapshot, OPERATION_ID } from "../sim/seed.js";
 import {
   createDynamoClients,
   DynamoOperationStore,
   ensureOperationsTable,
+  listOperationsInDynamo,
   seedOperationInDynamo,
 } from "../store/dynamo.js";
 
@@ -73,6 +75,30 @@ const resolveDynamoStore: ResolveStore = async (operationId, opts) => {
   return { store, reset };
 };
 
+async function listOperations() {
+  await ensureTableOnce();
+  const { doc } = getClients();
+  let ops = await listOperationsInDynamo(doc, TABLE_NAME);
+  if (!ops.some((o) => o.operationId === OPERATION_ID)) {
+    const handle = await resolveDynamoStore(OPERATION_ID, { allowAutoSeed: true });
+    if (handle) ops = await listOperationsInDynamo(doc, TABLE_NAME);
+  }
+  return ops;
+}
+
+async function createOperation(snapshot: PlanningSnapshot) {
+  await ensureTableOnce();
+  const { doc } = getClients();
+  await seedOperationInDynamo(doc, TABLE_NAME, snapshot, []);
+  const store = new DynamoOperationStore(doc, TABLE_NAME, snapshot.operationId);
+  return {
+    store,
+    reset: async () => {
+      await seedOperationInDynamo(doc, TABLE_NAME, snapshot, []);
+    },
+  };
+}
+
 export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> {
   try {
     const result = await routeApiRequest(
@@ -82,7 +108,12 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
         rawBody: event.body,
       },
       resolveDynamoStore,
-      { tableName: TABLE_NAME, endpointConfigured: getEndpointConfigured() },
+      {
+        tableName: TABLE_NAME,
+        endpointConfigured: getEndpointConfigured(),
+        listOperations,
+        createOperation,
+      },
     );
 
     return {

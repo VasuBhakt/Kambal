@@ -4,6 +4,8 @@ import type { NeedReviewStatus, PlanCandidate, PlanningSnapshot, Report } from "
 import type { DomainEvent, EventApplyResult } from "../events/contracts.js";
 import { applyEventToSnapshot } from "../events/apply.js";
 import type {
+  AddDepotInput,
+  AddTeamInput,
   CommitResult,
   LogEntry,
   OperationStore,
@@ -34,7 +36,9 @@ export class InMemoryOperationStore implements OperationStore {
   }
 
   async readSnapshot(): Promise<PlanningSnapshot> {
-    return structuredClone(this.state);
+    const copy = structuredClone(this.state);
+    if (copy.isDemo === false) copy.asOf = new Date().toISOString();
+    return copy;
   }
 
   async applyEvent(event: DomainEvent): Promise<EventApplyResult> {
@@ -178,6 +182,43 @@ export class InMemoryOperationStore implements OperationStore {
       reviewStatus: need.reviewStatus,
       newStateRevision: this.state.stateRevision,
     };
+  }
+
+  async addDepot(input: AddDepotInput): Promise<{ depotId: string; newStateRevision: number }> {
+    const depotId =
+      input.depotId?.trim() || `depot_${this.state.depots.length + 1}_${Date.now().toString(36)}`;
+    this.state.depots.push({
+      depotId,
+      operationId: this.state.operationId,
+      name: input.name.trim(),
+      location: input.location,
+      onHandBlankets: input.availableBlankets,
+      reservedBlankets: 0,
+      availableBlankets: input.availableBlankets,
+    });
+    this.state.stateRevision += 1;
+    await this.appendLog(
+      "EVENT_APPLIED",
+      `DEPOT_ADDED ${input.name.trim()} (${input.availableBlankets} blankets)`,
+    );
+    return { depotId, newStateRevision: this.state.stateRevision };
+  }
+
+  async addTeam(input: AddTeamInput): Promise<{ teamId: string; newStateRevision: number }> {
+    const teamId =
+      input.teamId?.trim() || `team_${this.state.teams.length + 1}_${Date.now().toString(36)}`;
+    this.state.teams.push({
+      teamId,
+      operationId: this.state.operationId,
+      name: input.name.trim(),
+      startDepotId: input.startDepotId,
+      vehicleCapacityBlankets: input.vehicleCapacityBlankets,
+      shiftEndsAt: input.shiftEndsAt,
+      status: "AVAILABLE",
+    });
+    this.state.stateRevision += 1;
+    await this.appendLog("EVENT_APPLIED", `TEAM_ADDED ${input.name.trim()}`);
+    return { teamId, newStateRevision: this.state.stateRevision };
   }
 
   async appendLog(type: LogEntry["type"], message: string): Promise<void> {

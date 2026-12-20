@@ -6,6 +6,7 @@ import type {
   Need,
   PlanCandidate,
   PlannedRun,
+  PlanningSnapshot,
   ReportTag,
   UncoveredReason,
   VolunteerTeam,
@@ -15,7 +16,7 @@ import { diffPlans } from "../planner/diff.js";
 import type { PlanDiff } from "../planner/contracts.js";
 import { DEFAULT_PLANNER_CONFIG, planDispatch } from "../planner/plan.js";
 import { HOTSPOTS, OPERATION_ID } from "../sim/seed.js";
-import type { LogEntry, OperationStore } from "../store/contracts.js";
+import type { LogEntry, OperationStore, OperationSummary } from "../store/contracts.js";
 import { replan, StalePlanRetriesExhausted } from "./replan.js";
 
 const VALID_TAGS = new Set<ReportTag>([
@@ -73,6 +74,9 @@ export interface BoardNeed extends Need {
 
 export interface BoardResponse {
   operationId: string;
+  operationName: string;
+  city: string;
+  isDemo: boolean;
   asOf: string;
   stateRevision: number;
   currentPlanVersion: number;
@@ -112,6 +116,9 @@ export async function buildBoard(store: OperationStore): Promise<BoardResponse> 
 
   return {
     operationId: snap.operationId,
+    operationName: snap.operationName ?? snap.operationId,
+    city: snap.city ?? "Custom",
+    isDemo: snap.isDemo ?? snap.operationId === OPERATION_ID,
     asOf: snap.asOf,
     stateRevision: snap.stateRevision,
     currentPlanVersion: snap.currentPlanVersion,
@@ -127,7 +134,9 @@ export async function buildBoard(store: OperationStore): Promise<BoardResponse> 
     latestDiff,
     log,
     syntheticDataNotice:
-      "ALL DATA IS SYNTHETIC DEMO DATA. Priority scores and travel estimates are demo heuristics, not medical triage or navigation.",
+      snap.isDemo === false
+        ? "Live operational workspace — travel times are straight-line estimates, not turn-by-turn navigation."
+        : "Sample Kolkata outreach scenario — travel times and triage scores are planning estimates.",
   };
 }
 
@@ -159,10 +168,17 @@ function parseBody(raw: string | null | undefined): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
+export interface ApiMetaOptions {
+  tableName?: string;
+  endpointConfigured?: boolean;
+  listOperations?: () => Promise<OperationSummary[]>;
+  createOperation?: (snapshot: PlanningSnapshot) => Promise<StoreHandle>;
+}
+
 export async function routeApiRequest(
   req: { method: string; path: string; rawBody?: string | null },
   resolveStore: ResolveStore,
-  meta: { tableName?: string; endpointConfigured?: boolean } = {},
+  meta: ApiMetaOptions = {},
 ): Promise<ApiResponse> {
   const method = req.method.toUpperCase();
   const path = req.path.replace(/\/+$/, "") || "/";
@@ -193,6 +209,126 @@ export async function routeApiRequest(
   }
 
   const parts = path.split("/").filter(Boolean);
+
+  // GET /operations
+  if (method === "GET" && parts.length === 1 && parts[0] === "operations") {
+    const operations = meta.listOperations ? await meta.listOperations() : [];
+    return { statusCode: 200, body: { operations } };
+  }
+
+  // POST /operations (create custom city / outreach network)
+  if (method === "POST" && parts.length === 1 && parts[0] === "operations") {
+    if (!meta.createOperation) {
+      return apiError(501, "NOT_IMPLEMENTED", "Creating operations is not configured.");
+    }
+    const operationName = typeof body.operationName === "string" ? body.operationName.trim() : "";
+    const city = typeof body.city === "string" ? body.city.trim() : "";
+    const rawDepots = Array.isArray(body.depots) ? body.depots : [];
+    const rawTeams = Array.isArray(body.teams) ? body.teams : [];
+
+    if (!operationName || !city || rawDepots.length === 0 || rawTeams.length === 0) {
+      return apiError(
+        400,
+        "INVALID_OPERATION",
+        "Provide operationName, city, at least 1 depot, and at least 1 volunteer team.",
+      );
+    }
+
+    const slug = `${city}-${operationName}`
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_|_$/g, "")
+      .slice(0, 28);
+    const operationId =
+      typeof body.operationId === "string" && body.operationId.trim()
+        ? body.operationId.trim()
+        : `op_${slug || "shift"}_${Date.now().toString(36)}`;
+
+    const nowMs = Date.now();
+    const depots: Depot[] = [];
+    for (let i = 0; i < rawDepots.length; i++) {
+      const d = rawDepots[i] as Record<string, unknown>;
+      const loc = d?.location as Partial<GeoPoint> | undefined;
+      const qty = Number(d?.availableBlankets);
+      const name = typeof d?.name === "string" ? d.name.trim() : "";
+      if (
+        !name ||
+        !loc ||
+        typeof loc.lat !== "number" ||
+        typeof loc.lng !== "number" ||
+        !Number.isFinite(qty) ||
+        qty < 0
+      ) {
+        return apiError(400, "INVALID_DEPOT", "Each depot needs name, location {lat, lng}, and stock >= 0.");
+      }
+      depots.push({
+        depotId:
+          typeof d.depotId === "string" && d.depotId.trim()
+            ? d.depotId.trim()
+            : `depot_${i + 1}`,
+        operationId,
+        name,
+        location: { lat: loc.lat, lng: loc.lng },
+        onHandBlankets: Math.round(qty),
+        reservedBlankets: 0,
+        availableBlankets: Math.round(qty),
+      });
+    }
+
+    const depotIds = new Set(depots.map((d) => d.depotId));
+    const teams: VolunteerTeam[] = [];
+    for (let i = 0; i < rawTeams.length; i++) {
+      const t = rawTeams[i] as Record<string, unknown>;
+      const name = typeof t?.name === "string" ? t.name.trim() : "";
+      const startDepotId =
+        typeof t?.startDepotId === "string" && depotIds.has(t.startDepotId)
+          ? t.startDepotId
+          : depots[0]!.depotId;
+      const cap = Number(t?.vehicleCapacityBlankets);
+      const shiftHours = Number(t?.shiftHours ?? 6);
+      if (!name || !Number.isFinite(cap) || cap < 1) {
+        return apiError(
+          400,
+          "INVALID_TEAM",
+          "Each crew needs name, valid startDepotId, and vehicleCapacityBlankets >= 1.",
+        );
+      }
+      const shiftEndsAt =
+        typeof t?.shiftEndsAt === "string" && t.shiftEndsAt
+          ? t.shiftEndsAt
+          : new Date(nowMs + Math.max(1, shiftHours) * 3600_000).toISOString();
+      teams.push({
+        teamId:
+          typeof t.teamId === "string" && t.teamId.trim() ? t.teamId.trim() : `team_${i + 1}`,
+        operationId,
+        name,
+        startDepotId,
+        vehicleCapacityBlankets: Math.round(cap),
+        shiftEndsAt,
+        status: "AVAILABLE",
+      });
+    }
+
+    const snapshot: PlanningSnapshot = {
+      operationId,
+      operationName,
+      city,
+      isDemo: false,
+      asOf: new Date(nowMs).toISOString(),
+      stateRevision: 1,
+      currentPlanVersion: 0,
+      needs: [],
+      depots,
+      teams,
+    };
+
+    const handle = await meta.createOperation(snapshot);
+    return {
+      statusCode: 201,
+      body: { operationId, board: await buildBoard(handle.store) },
+    };
+  }
+
   // Expect /operations/{operationId}/...
   if (parts[0] !== "operations" || !parts[1]) {
     return apiError(404, "NOT_FOUND", `Route ${method} ${path} not found.`);
@@ -434,6 +570,77 @@ export async function routeApiRequest(
     } catch (err) {
       return apiError(404, "NEED_NOT_FOUND", (err as Error).message);
     }
+  }
+
+  // POST /operations/{opId}/depots
+  if (method === "POST" && sub.length === 1 && sub[0] === "depots") {
+    const handle = await resolveStore(operationId, {
+      allowAutoSeed: operationId === OPERATION_ID,
+    });
+    if (!handle) return apiError(404, "OPERATION_NOT_FOUND", `Operation ${operationId} not found.`);
+    if (!handle.store.addDepot) {
+      return apiError(501, "NOT_IMPLEMENTED", "Adding depots not supported by store.");
+    }
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const loc = body.location as Partial<GeoPoint> | undefined;
+    const qty = Number(body.availableBlankets);
+    if (
+      !name ||
+      !loc ||
+      typeof loc.lat !== "number" ||
+      typeof loc.lng !== "number" ||
+      !Number.isFinite(qty) ||
+      qty < 0
+    ) {
+      return apiError(400, "INVALID_DEPOT", "Depot requires name, location {lat, lng}, and stock >= 0.");
+    }
+    const result = await handle.store.addDepot({
+      depotId: typeof body.depotId === "string" ? body.depotId : undefined,
+      name,
+      location: { lat: loc.lat, lng: loc.lng },
+      availableBlankets: Math.round(qty),
+    });
+    if (body.autoReplan === true) {
+      await replan(handle.store, planDispatch, DEFAULT_PLANNER_CONFIG);
+    }
+    return { statusCode: 201, body: { result, board: await buildBoard(handle.store) } };
+  }
+
+  // POST /operations/{opId}/teams
+  if (method === "POST" && sub.length === 1 && sub[0] === "teams") {
+    const handle = await resolveStore(operationId, {
+      allowAutoSeed: operationId === OPERATION_ID,
+    });
+    if (!handle) return apiError(404, "OPERATION_NOT_FOUND", `Operation ${operationId} not found.`);
+    if (!handle.store.addTeam) {
+      return apiError(501, "NOT_IMPLEMENTED", "Adding crews not supported by store.");
+    }
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const startDepotId = typeof body.startDepotId === "string" ? body.startDepotId.trim() : "";
+    const cap = Number(body.vehicleCapacityBlankets);
+    const shiftHours = Number(body.shiftHours ?? 6);
+    if (!name || !startDepotId || !Number.isFinite(cap) || cap < 1) {
+      return apiError(
+        400,
+        "INVALID_TEAM",
+        "Crew requires name, startDepotId, and vehicleCapacityBlankets >= 1.",
+      );
+    }
+    const shiftEndsAt =
+      typeof body.shiftEndsAt === "string" && body.shiftEndsAt
+        ? body.shiftEndsAt
+        : new Date(Date.now() + Math.max(1, shiftHours) * 3600_000).toISOString();
+    const result = await handle.store.addTeam({
+      teamId: typeof body.teamId === "string" ? body.teamId : undefined,
+      name,
+      startDepotId,
+      vehicleCapacityBlankets: Math.round(cap),
+      shiftEndsAt,
+    });
+    if (body.autoReplan === true) {
+      await replan(handle.store, planDispatch, DEFAULT_PLANNER_CONFIG);
+    }
+    return { statusCode: 201, body: { result, board: await buildBoard(handle.store) } };
   }
 
   // GET /operations/{opId}/teams/{teamId}/run

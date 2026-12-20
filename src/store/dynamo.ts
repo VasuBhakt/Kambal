@@ -29,9 +29,12 @@ import type {
 import { applyEventToSnapshot } from "../events/apply.js";
 import type { DomainEvent, EventApplyResult } from "../events/contracts.js";
 import type {
+  AddDepotInput,
+  AddTeamInput,
   CommitResult,
   LogEntry,
   OperationStore,
+  OperationSummary,
   ReviewNeedResult,
   SubmitReportInput,
   SubmitReportResult,
@@ -51,6 +54,9 @@ interface MetaItem {
   PK: string;
   SK: string;
   operationId: string;
+  operationName?: string;
+  city?: string;
+  isDemo?: boolean;
   asOf: string;
   stateRevision: number;
   currentPlanVersion: number;
@@ -220,9 +226,21 @@ export async function seedOperationInDynamo(
 
   const items: Record<string, unknown>[] = [
     {
+      PK: "OPS",
+      SK: `OP#${snapshot.operationId}`,
+      operationId: snapshot.operationId,
+      operationName: snapshot.operationName ?? snapshot.operationId,
+      city: snapshot.city ?? "Custom",
+      isDemo: snapshot.isDemo ?? false,
+      createdAt: new Date().toISOString(),
+    },
+    {
       PK: opPk,
       SK: "META",
       operationId: snapshot.operationId,
+      ...(snapshot.operationName ? { operationName: snapshot.operationName } : {}),
+      ...(snapshot.city ? { city: snapshot.city } : {}),
+      ...(snapshot.isDemo !== undefined ? { isDemo: snapshot.isDemo } : {}),
       asOf: snapshot.asOf,
       stateRevision: snapshot.stateRevision,
       currentPlanVersion: snapshot.currentPlanVersion,
@@ -349,7 +367,10 @@ export class DynamoOperationStore implements OperationStore {
 
       return {
         operationId: meta1.operationId,
-        asOf: meta1.asOf,
+        ...(meta1.operationName ? { operationName: meta1.operationName } : {}),
+        ...(meta1.city ? { city: meta1.city } : {}),
+        ...(meta1.isDemo !== undefined ? { isDemo: meta1.isDemo } : {}),
+        asOf: meta1.isDemo === false ? new Date().toISOString() : meta1.asOf,
         stateRevision: r1,
         currentPlanVersion: meta1.currentPlanVersion,
         needs,
@@ -934,4 +955,147 @@ export class DynamoOperationStore implements OperationStore {
     }
     throw new Error(`REVIEW_NEED_CONFLICTS_EXHAUSTED for ${needId}`);
   }
+
+  async addDepot(input: AddDepotInput): Promise<{ depotId: string; newStateRevision: number }> {
+    const snap = await this.readSnapshot();
+    const depotId =
+      input.depotId?.trim() || `depot_${snap.depots.length + 1}_${Date.now().toString(36)}`;
+    const depot: Depot = {
+      depotId,
+      operationId: this.operationId,
+      name: input.name.trim(),
+      location: input.location,
+      onHandBlankets: input.availableBlankets,
+      reservedBlankets: 0,
+      availableBlankets: input.availableBlankets,
+    };
+
+    for (let attempt = 1; attempt <= MAX_TX_CONFLICT_RETRIES; attempt++) {
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                Put: {
+                  TableName: this.tableName,
+                  Item: { PK: pk(this.operationId), SK: `DEPOT#${depotId}`, ...depot },
+                  ConditionExpression: "attribute_not_exists(PK)",
+                },
+              },
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: { PK: pk(this.operationId), SK: "META" },
+                  UpdateExpression: "ADD stateRevision :one",
+                  ExpressionAttributeValues: { ":one": 1 },
+                },
+              },
+            ],
+          }),
+        );
+        const metaAfter = await this.readMeta();
+        await this.appendLog(
+          "EVENT_APPLIED",
+          `DEPOT_ADDED ${depot.name} (${depot.availableBlankets} blankets)`,
+        );
+        return { depotId, newStateRevision: metaAfter.stateRevision };
+      } catch (err) {
+        const reasons = getCancellationReasons(err);
+        if (
+          reasons?.some((r) => r.Code === "TransactionConflict") &&
+          attempt < MAX_TX_CONFLICT_RETRIES
+        ) {
+          await sleep(backoffMs(attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(`ADD_DEPOT_CONFLICTS_EXHAUSTED for ${depotId}`);
+  }
+
+  async addTeam(input: AddTeamInput): Promise<{ teamId: string; newStateRevision: number }> {
+    const snap = await this.readSnapshot();
+    const teamId =
+      input.teamId?.trim() || `team_${snap.teams.length + 1}_${Date.now().toString(36)}`;
+    const team: VolunteerTeam = {
+      teamId,
+      operationId: this.operationId,
+      name: input.name.trim(),
+      startDepotId: input.startDepotId,
+      vehicleCapacityBlankets: input.vehicleCapacityBlankets,
+      shiftEndsAt: input.shiftEndsAt,
+      status: "AVAILABLE",
+    };
+
+    for (let attempt = 1; attempt <= MAX_TX_CONFLICT_RETRIES; attempt++) {
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                Put: {
+                  TableName: this.tableName,
+                  Item: { PK: pk(this.operationId), SK: `TEAM#${teamId}`, ...team },
+                  ConditionExpression: "attribute_not_exists(PK)",
+                },
+              },
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: { PK: pk(this.operationId), SK: "META" },
+                  UpdateExpression: "ADD stateRevision :one",
+                  ExpressionAttributeValues: { ":one": 1 },
+                },
+              },
+            ],
+          }),
+        );
+        const metaAfter = await this.readMeta();
+        await this.appendLog("EVENT_APPLIED", `TEAM_ADDED ${team.name}`);
+        return { teamId, newStateRevision: metaAfter.stateRevision };
+      } catch (err) {
+        const reasons = getCancellationReasons(err);
+        if (
+          reasons?.some((r) => r.Code === "TransactionConflict") &&
+          attempt < MAX_TX_CONFLICT_RETRIES
+        ) {
+          await sleep(backoffMs(attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(`ADD_TEAM_CONFLICTS_EXHAUSTED for ${teamId}`);
+  }
+}
+
+export async function listOperationsInDynamo(
+  doc: DynamoDBDocumentClient,
+  tableName: string,
+): Promise<OperationSummary[]> {
+  const out: OperationSummary[] = [];
+  let esk: Record<string, unknown> | undefined;
+  do {
+    const res = await doc.send(
+      new QueryCommand({
+        TableName: tableName,
+        KeyConditionExpression: "PK = :pk",
+        ExpressionAttributeValues: { ":pk": "OPS" },
+        ConsistentRead: true,
+        ExclusiveStartKey: esk,
+      }),
+    );
+    for (const item of res.Items ?? []) {
+      out.push({
+        operationId: String(item.operationId),
+        operationName: String(item.operationName ?? item.operationId),
+        city: String(item.city ?? "Custom"),
+        isDemo: Boolean(item.isDemo),
+        createdAt: String(item.createdAt ?? ""),
+      });
+    }
+    esk = res.LastEvaluatedKey;
+  } while (esk);
+  return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }

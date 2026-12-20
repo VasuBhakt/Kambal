@@ -52,18 +52,18 @@ export const HOTSPOTS: Hotspot[] = [
 ];
 
 export const DEPOTS: Depot[] = [
-  { depotId: "depot_central", operationId: OPERATION_ID, location: { lat: 22.5646, lng: 88.3515 },
+  { depotId: "depot_central", operationId: OPERATION_ID, name: "Central Depot", location: { lat: 22.5646, lng: 88.3515 },
     onHandBlankets: 12, reservedBlankets: 0, availableBlankets: 12 },
-  { depotId: "depot_south", operationId: OPERATION_ID, location: { lat: 22.5185, lng: 88.3664 },
+  { depotId: "depot_south", operationId: OPERATION_ID, name: "South Depot", location: { lat: 22.5185, lng: 88.3664 },
     onHandBlankets: 8, reservedBlankets: 0, availableBlankets: 8 },
 ];
 
 export const TEAMS: VolunteerTeam[] = [
-  { teamId: "team_1", operationId: OPERATION_ID, startDepotId: "depot_central",
+  { teamId: "team_1", operationId: OPERATION_ID, name: "Crew 1 · Central Van", startDepotId: "depot_central",
     vehicleCapacityBlankets: 8, shiftEndsAt: SHIFT_END, status: "AVAILABLE" },
-  { teamId: "team_2", operationId: OPERATION_ID, startDepotId: "depot_central",
+  { teamId: "team_2", operationId: OPERATION_ID, name: "Crew 2 · Central Van", startDepotId: "depot_central",
     vehicleCapacityBlankets: 8, shiftEndsAt: SHIFT_END, status: "AVAILABLE" },
-  { teamId: "team_3", operationId: OPERATION_ID, startDepotId: "depot_south",
+  { teamId: "team_3", operationId: OPERATION_ID, name: "Crew 3 · South Van", startDepotId: "depot_south",
     vehicleCapacityBlankets: 8, shiftEndsAt: SHIFT_END, status: "AVAILABLE" },
 ];
 
@@ -104,6 +104,9 @@ export function buildSeedSnapshot(): { snapshot: PlanningSnapshot; reports: Repo
     reports,
     snapshot: {
       operationId: OPERATION_ID,
+      operationName: "Kolkata Sample Night",
+      city: "Kolkata",
+      isDemo: true,
       asOf: AS_OF,
       stateRevision: 1,
       currentPlanVersion: 0,

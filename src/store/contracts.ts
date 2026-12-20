@@ -33,6 +33,29 @@ export interface ReviewNeedResult {
   newStateRevision: number;
 }
 
+export interface OperationSummary {
+  operationId: string;
+  operationName: string;
+  city: string;
+  isDemo: boolean;
+  createdAt: string;
+}
+
+export interface AddDepotInput {
+  depotId?: string;
+  name: string;
+  location: GeoPoint;
+  availableBlankets: number;
+}
+
+export interface AddTeamInput {
+  teamId?: string;
+  name: string;
+  startDepotId: string;
+  vehicleCapacityBlankets: number;
+  shiftEndsAt: string;
+}
+
 export interface LogEntry {
   seq: number;
   type:
@@ -68,4 +91,6 @@ export interface OperationStore {
     needId: string,
     decision: "VERIFY" | "DISMISS" | "KEEP_PENDING" | "PRIORITIZE",
   ): Promise<ReviewNeedResult>;
+  addDepot?(input: AddDepotInput): Promise<{ depotId: string; newStateRevision: number }>;
+  addTeam?(input: AddTeamInput): Promise<{ teamId: string; newStateRevision: number }>;
 }

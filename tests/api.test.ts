@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { routeApiRequest, type ResolveStore } from "../src/service/board.js";
+import type { PlanningSnapshot } from "../src/domain/types.js";
+import { routeApiRequest, type ResolveStore, type StoreHandle } from "../src/service/board.js";
 import { buildSeedSnapshot, OPERATION_ID } from "../src/sim/seed.js";
+import type { OperationSummary } from "../src/store/contracts.js";
 import { InMemoryOperationStore } from "../src/store/memory.js";
 
-function createTestResolver(): ResolveStore {
-  const stores = new Map<string, { store: InMemoryOperationStore; reset: () => Promise<void> }>();
-  return async (operationId, opts) => {
+function createTestHarness() {
+  const stores = new Map<string, StoreHandle>();
+  const summaries: OperationSummary[] = [];
+
+  const resolve: ResolveStore = async (operationId, opts) => {
     let entry = stores.get(operationId);
     if (!entry) {
       if (!opts?.allowAutoSeed) return null;
@@ -24,7 +28,32 @@ function createTestResolver(): ResolveStore {
     }
     return entry;
   };
+
+  const meta = {
+    listOperations: async () => summaries,
+    createOperation: async (snapshot: PlanningSnapshot) => {
+      const handle: StoreHandle = {
+        store: new InMemoryOperationStore(snapshot, []),
+        reset: async () => {
+          handle.store = new InMemoryOperationStore(snapshot, []);
+        },
+      };
+      stores.set(snapshot.operationId, handle);
+      summaries.push({
+        operationId: snapshot.operationId,
+        operationName: snapshot.operationName ?? snapshot.operationId,
+        city: snapshot.city ?? "Custom",
+        isDemo: false,
+        createdAt: snapshot.asOf,
+      });
+      return handle;
+    },
+  };
+
+  return { resolve, meta };
 }
+
+const createTestResolver = (): ResolveStore => createTestHarness().resolve;
 
 describe("API router (board, simulation, events, reports, review, volunteer run)", () => {
   it("returns health and auto-seeds default operation board", async () => {
@@ -155,5 +184,103 @@ describe("API router (board, simulation, events, reports, review, volunteer run)
     const teams = (back.body as { board: { teams: Array<{ teamId: string; status: string }> } })
       .board.teams;
     expect(teams.find((t) => t.teamId === "team_2")?.status).toBe("AVAILABLE");
+  });
+
+  it("creates a custom city network, adds depot/crew, and dispatches a named sighting", async () => {
+    const { resolve, meta } = createTestHarness();
+    const created = await routeApiRequest(
+      {
+        method: "POST",
+        path: "/operations",
+        rawBody: JSON.stringify({
+          operationName: "Central Delhi Cold Relief",
+          city: "New Delhi",
+          depots: [
+            {
+              name: "Connaught Depot",
+              location: { lat: 28.6315, lng: 77.2167 },
+              availableBlankets: 20,
+            },
+          ],
+          teams: [
+            {
+              name: "Delhi Van 1",
+              startDepotId: "depot_1",
+              vehicleCapacityBlankets: 10,
+              shiftHours: 6,
+            },
+          ],
+        }),
+      },
+      resolve,
+      meta,
+    );
+    expect(created.statusCode).toBe(201);
+    const opId = (created.body as { operationId: string }).operationId;
+
+    const listRes = await routeApiRequest({ method: "GET", path: "/operations" }, resolve, meta);
+    expect((listRes.body as { operations: unknown[] }).operations).toHaveLength(1);
+
+    const addDepot = await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${opId}/depots`,
+        rawBody: JSON.stringify({
+          name: "Old Delhi Depot",
+          location: { lat: 28.6562, lng: 77.241 },
+          availableBlankets: 15,
+        }),
+      },
+      resolve,
+      meta,
+    );
+    expect(addDepot.statusCode).toBe(201);
+
+    const addTeam = await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${opId}/teams`,
+        rawBody: JSON.stringify({
+          name: "Delhi Van 2",
+          startDepotId: "depot_1",
+          vehicleCapacityBlankets: 12,
+          shiftHours: 6,
+        }),
+      },
+      resolve,
+      meta,
+    );
+    expect(addTeam.statusCode).toBe(201);
+
+    const report = await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${opId}/reports`,
+        rawBody: JSON.stringify({
+          submissionKey: "delhi_sub_1",
+          areaName: "Kashmere Gate ISBT",
+          location: { lat: 28.6675, lng: 77.2282 },
+          headcountEstimate: 4,
+          tags: ["elderly", "no_blanket"],
+          urgent: true,
+          autoReplan: true,
+        }),
+      },
+      resolve,
+      meta,
+    );
+    expect(report.statusCode).toBe(201);
+    const board = (
+      report.body as {
+        board: {
+          city: string;
+          needs: Array<{ label: string }>;
+          plan: { runs: Array<{ stops: Array<{ needId: string }> }> };
+        };
+      }
+    ).board;
+    expect(board.city).toBe("New Delhi");
+    expect(board.needs[0]!.label).toBe("Kashmere Gate ISBT");
+    expect(board.plan.runs.some((r) => r.stops.length === 1)).toBe(true);
   });
 });
