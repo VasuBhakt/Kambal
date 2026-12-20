@@ -53,9 +53,9 @@ export const HOTSPOTS: Hotspot[] = [
 
 export const DEPOTS: Depot[] = [
   { depotId: "depot_central", operationId: OPERATION_ID, name: "Central Depot", location: { lat: 22.5646, lng: 88.3515 },
-    onHandBlankets: 12, reservedBlankets: 0, availableBlankets: 12 },
+    onHandBlankets: 14, reservedBlankets: 0, availableBlankets: 14 },
   { depotId: "depot_south", operationId: OPERATION_ID, name: "South Depot", location: { lat: 22.5185, lng: 88.3664 },
-    onHandBlankets: 8, reservedBlankets: 0, availableBlankets: 8 },
+    onHandBlankets: 6, reservedBlankets: 0, availableBlankets: 6 },
 ];
 
 export const TEAMS: VolunteerTeam[] = [

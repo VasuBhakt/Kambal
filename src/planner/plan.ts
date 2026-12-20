@@ -21,7 +21,7 @@ export const DEFAULT_PLANNER_CONFIG: PlannerConfig = {
   depotLoadingMinutes: 10,
   priorityWeight: 10,
   travelTimeWeight: 0.05,
-  disruptionWeight: 1.5,
+  disruptionWeight: 0.4,
   maxLocalSearchPasses: 10,
   freezeNextStop: true,
 };
@@ -150,6 +150,36 @@ function removeAt(runs: WorkRun[], ri: number, si: number): WorkRun[] {
   );
 }
 
+function canAccept(ctx: Ctx, runs: WorkRun[], ri: number, extraBlankets: number): boolean {
+  const run = runs[ri]!;
+  if (run.team.status === "UNAVAILABLE") return false;
+  if (load(run.stops) + extraBlankets > run.team.vehicleCapacityBlankets) return false;
+  const committed = committedByDepot(runs);
+  if ((committed.get(run.depot.depotId) ?? 0) + extraBlankets > run.depot.availableBlankets) {
+    return false;
+  }
+  return true;
+}
+
+function bestPositionFor(
+  ctx: Ctx,
+  run: WorkRun,
+  need: Need,
+): { pos: number; deltaMinutes: number } | null {
+  const base = routeMinutes(ctx, run, run.stops);
+  let best: { pos: number; deltaMinutes: number } | null = null;
+  for (let pos = run.frozen; pos <= run.stops.length; pos++) {
+    const stops = [...run.stops.slice(0, pos), newStop(need), ...run.stops.slice(pos)];
+    const t = routeMinutes(ctx, run, stops);
+    if (!withinShift(ctx, run.team, t)) continue;
+    const deltaMinutes = t - base;
+    if (best === null || deltaMinutes < best.deltaMinutes - EPS) {
+      best = { pos, deltaMinutes };
+    }
+  }
+  return best;
+}
+
 function totalCost(ctx: Ctx, runs: WorkRun[]): number {
   let c = 0;
   for (const r of runs) {
@@ -170,11 +200,13 @@ function improve(
   let runs = start;
   let pending = [...leftover];
   let moves = 0;
-  const maxMoves = ctx.cfg.maxLocalSearchPasses * 10;
+  const maxMoves = ctx.cfg.maxLocalSearchPasses * 15;
 
   while (moves < maxMoves) {
     let changed = false;
 
+    // 1. Insert any feasible leftover needs (sorted highest priority first).
+    pending.sort((a, b) => b.priorityScore - a.priorityScore || a.needId.localeCompare(b.needId));
     for (const n of [...pending]) {
       const ins = bestInsertion(ctx, runs, n);
       if (ins.ok) {
@@ -184,8 +216,58 @@ function improve(
       }
     }
 
+    // 2. Priority-driven replacement: if an uncovered need outranks an unfrozen stop, swap them.
+    if (pending.length > 0) {
+      let bestReplace: {
+        pendingIdx: number;
+        ri: number;
+        si: number;
+        pos: number;
+        gain: number;
+      } | null = null;
+
+      for (let pi = 0; pi < pending.length; pi++) {
+        const high = pending[pi]!;
+        for (let ri = 0; ri < runs.length; ri++) {
+          const run = runs[ri]!;
+          if (run.team.status === "UNAVAILABLE") continue;
+          for (let si = run.frozen; si < run.stops.length; si++) {
+            const low = ctx.needById.get(run.stops[si]!.needId)!;
+            if (high.priorityScore <= low.priorityScore + EPS) continue;
+            const reduced = removeAt(runs, ri, si);
+            if (!canAccept(ctx, reduced, ri, high.blanketsRequired)) continue;
+            const posChoice = bestPositionFor(ctx, reduced[ri]!, high);
+            if (!posChoice) continue;
+            const prioGain = (high.priorityScore - low.priorityScore) * ctx.cfg.priorityWeight;
+            const travelDiff =
+              (routeMinutes(ctx, reduced[ri]!, insertAt(reduced, ri, posChoice.pos, high)[ri]!.stops) -
+                routeMinutes(ctx, run, run.stops)) *
+              ctx.cfg.travelTimeWeight;
+            const gain = prioGain - travelDiff;
+            if (gain > EPS && (bestReplace === null || gain > bestReplace.gain + EPS)) {
+              bestReplace = { pendingIdx: pi, ri, si, pos: posChoice.pos, gain };
+            }
+          }
+        }
+      }
+
+      if (bestReplace) {
+        const high = pending[bestReplace.pendingIdx]!;
+        const low = ctx.needById.get(runs[bestReplace.ri]!.stops[bestReplace.si]!.needId)!;
+        const reduced = removeAt(runs, bestReplace.ri, bestReplace.si);
+        runs = insertAt(reduced, bestReplace.ri, bestReplace.pos, high);
+        pending.splice(bestReplace.pendingIdx, 1, low);
+        moves++;
+        changed = true;
+        continue;
+      }
+    }
+
     const current = totalCost(ctx, runs);
-    outer: for (let ri = 0; ri < runs.length; ri++) {
+
+    // 3. Relocate: move one unfrozen stop to a better position or team.
+    let didRelocate = false;
+    outerRelocate: for (let ri = 0; ri < runs.length; ri++) {
       const run = runs[ri]!;
       for (let si = run.frozen; si < run.stops.length; si++) {
         const need = ctx.needById.get(run.stops[si]!.needId)!;
@@ -197,10 +279,69 @@ function improve(
           runs = candidate;
           moves++;
           changed = true;
-          break outer;
+          didRelocate = true;
+          break outerRelocate;
         }
       }
     }
+    if (didRelocate) continue;
+
+    // 4. Cross-team swap: exchange two unfrozen stops across teams (breaks capacity deadlocks).
+    let didSwap = false;
+    outerSwap: for (let r1 = 0; r1 < runs.length; r1++) {
+      const run1 = runs[r1]!;
+      if (run1.team.status === "UNAVAILABLE") continue;
+      for (let s1 = run1.frozen; s1 < run1.stops.length; s1++) {
+        const n1 = ctx.needById.get(run1.stops[s1]!.needId)!;
+        for (let r2 = r1 + 1; r2 < runs.length; r2++) {
+          const run2 = runs[r2]!;
+          if (run2.team.status === "UNAVAILABLE") continue;
+          for (let s2 = run2.frozen; s2 < run2.stops.length; s2++) {
+            const n2 = ctx.needById.get(run2.stops[s2]!.needId)!;
+            const stripped = removeAt(removeAt(runs, r1, s1), r2, s2);
+            if (!canAccept(ctx, stripped, r1, n2.blanketsRequired)) continue;
+            const p1 = bestPositionFor(ctx, stripped[r1]!, n2);
+            if (!p1) continue;
+            const after1 = insertAt(stripped, r1, p1.pos, n2);
+            if (!canAccept(ctx, after1, r2, n1.blanketsRequired)) continue;
+            const p2 = bestPositionFor(ctx, after1[r2]!, n1);
+            if (!p2) continue;
+            const candidate = insertAt(after1, r2, p2.pos, n1);
+            if (totalCost(ctx, candidate) < current - EPS) {
+              runs = candidate;
+              moves++;
+              changed = true;
+              didSwap = true;
+              break outerSwap;
+            }
+          }
+        }
+      }
+    }
+    if (didSwap) continue;
+
+    // 5. Intra-route 2-opt: reverse unfrozen sub-segments to untangle crossed paths.
+    outerTwoOpt: for (let ri = 0; ri < runs.length; ri++) {
+      const run = runs[ri]!;
+      const baseCost = routeMinutes(ctx, run, run.stops);
+      for (let i = run.frozen; i < run.stops.length - 1; i++) {
+        for (let j = i + 1; j < run.stops.length; j++) {
+          const reversed = [
+            ...run.stops.slice(0, i),
+            ...run.stops.slice(i, j + 1).reverse(),
+            ...run.stops.slice(j + 1),
+          ];
+          const t = routeMinutes(ctx, run, reversed);
+          if (withinShift(ctx, run.team, t) && t < baseCost - EPS) {
+            runs = runs.map((r, k) => (k === ri ? { ...r, stops: reversed } : r));
+            moves++;
+            changed = true;
+            break outerTwoOpt;
+          }
+        }
+      }
+    }
+
     if (!changed) break;
   }
   return { runs, leftover: pending };

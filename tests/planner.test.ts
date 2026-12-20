@@ -63,4 +63,50 @@ describe("planDispatch: hard constraints", () => {
       { needId: "P", reason: "NEEDS_COORDINATOR_REVIEW" },
     ]);
   });
+
+  it("swaps geographically mismatched stops across full teams instead of crossing the city", () => {
+    // North depot/team starts holding a deep-South stop; South depot/team holds a North stop.
+    // Both vans are at full 2/2 capacity, so only a cross-team swap can fix the routes.
+    const northDepot = mkDepot("d_north", 22.62, 88.36, 10);
+    const southDepot = mkDepot("d_south", 22.47, 88.36, 10);
+    const northTeam = mkTeam("t_north", "d_north", 2);
+    const southTeam = mkTeam("t_south", "d_south", 2);
+    const nAnchor = mkNeed("n_anchor", 22.619, 88.361, 1, 9);
+    const sAnchor = mkNeed("s_anchor", 22.471, 88.361, 1, 9);
+    const nStop = mkNeed("n_stop", 22.618, 88.362, 1, 5);
+    const sStop = mkNeed("s_stop", 22.472, 88.362, 1, 5);
+
+    const prevSnap = mkSnap({
+      depots: [northDepot, southDepot],
+      teams: [northTeam, southTeam],
+      needs: [nAnchor, sAnchor, nStop, sStop],
+    });
+    const basePlan = planDispatch(prevSnap, CFG).candidate;
+    // Deliberately misassign stop #2 on both full teams
+    basePlan.runs.find((r) => r.teamId === "t_north")!.stops[1] = {
+      stopId: "s_stop",
+      needId: "s_stop",
+      sequence: 2,
+      blanketsToDeliver: 1,
+      status: "OPEN",
+    };
+    basePlan.runs.find((r) => r.teamId === "t_south")!.stops[1] = {
+      stopId: "n_stop",
+      needId: "n_stop",
+      sequence: 2,
+      blanketsToDeliver: 1,
+      status: "OPEN",
+    };
+
+    const repaired = planDispatch(
+      { ...prevSnap, previousPlan: basePlan, currentPlanVersion: 1 },
+      CFG,
+    ).candidate;
+
+    assertFeasible(prevSnap, repaired, CFG);
+    const northStops = repaired.runs.find((r) => r.teamId === "t_north")!.stops.map((s) => s.needId);
+    const southStops = repaired.runs.find((r) => r.teamId === "t_south")!.stops.map((s) => s.needId);
+    expect(northStops).toEqual(["n_anchor", "n_stop"]);
+    expect(southStops).toEqual(["s_anchor", "s_stop"]);
+  });
 });
