@@ -420,6 +420,24 @@ export function App() {
       setBoard(res.board);
     });
 
+  const handleClaimRun = (
+    teamId: string,
+    runId: string,
+    qty: number,
+    expectedPlanVersion: number,
+  ) =>
+    act(
+      `Reserved ${qty} blankets for ${crewName(teamId)} (Plan v${expectedPlanVersion}).`,
+      async () => {
+        const res = await api.claimRun(apiBase, operationId, runId, {
+          claimId: `claim_${runId}_v${expectedPlanVersion}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          expectedPlanVersion,
+        });
+        setSimResult(null);
+        setBoard(res.board);
+      },
+    );
+
   const handleGeocodeSighting = async () => {
     const results = await searchPlaces(placeQuery, board?.city);
     if (results.length === 0) {
@@ -979,39 +997,84 @@ export function App() {
                               <span className={`tag ${active ? "tag-good" : "tag-warn"}`}>
                                 {active ? "On Shift" : "Off Shift"}
                               </span>
+                              {(() => {
+                                if (!active || !run) return null;
+                                const pending = run.stops.filter((s) => s.status !== "DONE");
+                                if (pending.length === 0) return null;
+                                const claimed =
+                                  run.claimStatus === "CLAIMED" ||
+                                  pending.every((s) => s.status === "CLAIMED");
+                                const claimedQty = pending
+                                  .filter((s) => s.status === "CLAIMED")
+                                  .reduce((a, s) => a + s.blanketsToDeliver, 0);
+                                return claimed ? (
+                                  <span className="tag tag-good">
+                                    ✓ Claimed · {claimedQty} reserved
+                                  </span>
+                                ) : null;
+                              })()}
                             </div>
 
-                            {active ? (
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                disabled={busy}
-                                onClick={() =>
-                                  sendEvent(
-                                    `${crewName(team.teamId)} went off-shift and stops were reassigned.`,
-                                    "VOLUNTEER_UNAVAILABLE",
-                                    { teamId: team.teamId },
-                                  )
-                                }
-                              >
-                                Mark Off-Shift
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-warm"
-                                disabled={busy}
-                                onClick={() =>
-                                  sendEvent(
-                                    `${crewName(team.teamId)} is back on shift and routes updated.`,
-                                    "VOLUNTEER_AVAILABLE",
-                                    { teamId: team.teamId },
-                                  )
-                                }
-                              >
-                                Bring Back
-                              </button>
-                            )}
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              {(() => {
+                                if (!active || !run || !board.plan) return null;
+                                const openQty = run.stops
+                                  .filter((s) => s.status === "OPEN")
+                                  .reduce((a, s) => a + s.blanketsToDeliver, 0);
+                                const isClaimed =
+                                  run.claimStatus === "CLAIMED" ||
+                                  (run.stops.some((s) => s.status !== "DONE") && openQty === 0);
+                                if (isClaimed || openQty === 0) return null;
+                                return (
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary btn-sm"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      handleClaimRun(
+                                        team.teamId,
+                                        run.runId,
+                                        openQty,
+                                        board.plan!.planVersion,
+                                      )
+                                    }
+                                  >
+                                    Claim Run ({openQty})
+                                  </button>
+                                );
+                              })()}
+                              {active ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    sendEvent(
+                                      `${crewName(team.teamId)} went off-shift and stops were reassigned.`,
+                                      "VOLUNTEER_UNAVAILABLE",
+                                      { teamId: team.teamId },
+                                    )
+                                  }
+                                >
+                                  Mark Off-Shift
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-warm"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    sendEvent(
+                                      `${crewName(team.teamId)} is back on shift and routes updated.`,
+                                      "VOLUNTEER_AVAILABLE",
+                                      { teamId: team.teamId },
+                                    )
+                                  }
+                                >
+                                  Bring Back
+                                </button>
+                              )}
+                            </div>
                           </div>
 
                           <div
@@ -1201,7 +1264,10 @@ export function App() {
                             }}
                           >
                             <strong>{depotName(d.depotId)}</strong>
-                            <span className="tag">{d.availableBlankets} blankets</span>
+                            <span className="tag">
+                              {d.availableBlankets} avail
+                              {d.reservedBlankets > 0 ? ` · ${d.reservedBlankets} claimed` : ""}
+                            </span>
                           </div>
                           <div style={{ display: "flex", gap: 8 }}>
                             <button
@@ -1494,8 +1560,52 @@ export function App() {
                   </p>
                 );
               }
+              const pendingStops = run.stops.filter((s) => s.status !== "DONE");
+              const openQty = run.stops
+                .filter((s) => s.status === "OPEN")
+                .reduce((a, s) => a + s.blanketsToDeliver, 0);
+              const claimedQty = pendingStops
+                .filter((s) => s.status === "CLAIMED")
+                .reduce((a, s) => a + s.blanketsToDeliver, 0);
+              const isClaimed =
+                run.claimStatus === "CLAIMED" || (pendingStops.length > 0 && openQty === 0);
               return (
-                <div className="journey">
+                <>
+                  {team?.status === "AVAILABLE" && pendingStops.length > 0 && board.plan && (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        marginBottom: 14,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      {isClaimed ? (
+                        <span className="tag tag-good">
+                          ✓ Run Claimed · {claimedQty} blankets reserved
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={busy}
+                          onClick={() =>
+                            handleClaimRun(
+                              team.teamId,
+                              run.runId,
+                              openQty,
+                              board.plan!.planVersion,
+                            )
+                          }
+                        >
+                          Claim Run &amp; Reserve {openQty} Blankets
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <div className="journey">
                   {run.stops.map((s) => {
                     const isDone = s.status === "DONE";
                     return (
@@ -1531,7 +1641,8 @@ export function App() {
                       </div>
                     );
                   })}
-                </div>
+                  </div>
+                </>
               );
             })()}
           </section>

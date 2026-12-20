@@ -284,4 +284,24 @@ export const api = {
         body: JSON.stringify(team),
       },
     ),
+  claimRun: (
+    base: string,
+    opId: string,
+    runId: string,
+    payload: { claimId: string; expectedPlanVersion: number },
+  ) =>
+    req<{
+      result: {
+        status: "CLAIMED";
+        runId: string;
+        claimId: string;
+        reservedBlankets: number;
+        newStateRevision: number;
+        idempotentReplay: boolean;
+      };
+      board: BoardResponse;
+    }>(base, `/operations/${encodeURIComponent(opId)}/runs/${encodeURIComponent(runId)}/claim`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

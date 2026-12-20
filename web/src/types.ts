@@ -65,6 +65,8 @@ export interface PlannedRun {
   runId: string;
   teamId: string;
   depotId: string;
+  claimStatus?: "OPEN" | "CLAIMED";
+  claimId?: string;
   stops: PlanningStop[];
   estimatedTravelMinutes: number;
   estimatedFinishAt: string;
