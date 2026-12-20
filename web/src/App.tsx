@@ -1,9 +1,25 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, loadSavedApiBase, saveApiBase } from "./api";
-import { RoutePlot } from "./components/RoutePlot";
-import type { BoardResponse, LogEntry, ReportTag, SimulateResponse } from "./types";
+import {
+  api,
+  DEMO_OPERATION_ID,
+  geocodePlace,
+  loadSavedApiBase,
+  loadSavedOperationId,
+  reverseGeocode,
+  saveApiBase,
+  saveOperationId,
+} from "./api";
+import { CityMap } from "./components/CityMap";
+import type {
+  BoardResponse,
+  GeoPoint,
+  LogEntry,
+  OperationSummary,
+  ReportTag,
+  SimulateResponse,
+} from "./types";
 
-type Tab = "dispatch" | "crew" | "report" | "journal";
+type Tab = "dispatch" | "crew" | "report" | "setup" | "journal";
 type Theme = "light" | "dark";
 
 const ALL_TAGS: ReportTag[] = [
@@ -21,26 +37,6 @@ const TAG_LABELS: Record<ReportTag, string> = {
   no_blanket: "No blanket",
   other_vulnerability: "Vulnerable",
 };
-
-const CREW_NAMES: Record<string, string> = {
-  team_1: "Crew 1 · Central Van",
-  team_2: "Crew 2 · Central Van",
-  team_3: "Crew 3 · South Van",
-};
-
-const KOLKATA_ZONES = [
-  { name: "Kalighat", lat: 22.5204, lng: 88.3422 },
-  { name: "Ballygunge", lat: 22.528, lng: 88.3659 },
-  { name: "Park Circus", lat: 22.5431, lng: 88.3657 },
-  { name: "College Street", lat: 22.5765, lng: 88.3637 },
-  { name: "Jadavpur", lat: 22.4989, lng: 88.3714 },
-  { name: "Sealdah area", lat: 22.56752, lng: 88.37002 },
-  { name: "Park Street", lat: 22.55352, lng: 88.35232 },
-];
-
-const crewName = (id: string) => CREW_NAMES[id] ?? id;
-const depotName = (id: string) =>
-  id === "depot_central" ? "Central Depot" : id === "depot_south" ? "South Depot" : id;
 
 function waitingReason(reason: string): string {
   switch (reason) {
@@ -76,6 +72,8 @@ function journalLine(entry: LogEntry, labelFor: (id: string) => string): string 
     if (m.includes("VOLUNTEER_UNAVAILABLE")) return "A volunteer crew went off-shift.";
     if (m.includes("VOLUNTEER_AVAILABLE")) return "A volunteer crew returned to active duty.";
     if (m.includes("STOCK_CHANGED")) return "Depot blanket count was updated.";
+    if (m.includes("DEPOT_ADDED")) return `Added depot: ${m.replace("DEPOT_ADDED ", "")}.`;
+    if (m.includes("TEAM_ADDED")) return `Added volunteer crew: ${m.replace("TEAM_ADDED ", "")}.`;
     if (m.includes("REPORT_SUBMITTED")) {
       const id = m.match(/->\s*(need_\S+)/)?.[1];
       return `New street sighting added for ${id ? labelFor(id) : "a location"}.`;
@@ -155,7 +153,7 @@ function CoverageGauge({ covered, total }: { covered: number; total: number }) {
         </text>
       </svg>
       <div>
-        <div style={{ fontSize: 12, color: "var(--muted)" }}>Night Coverage</div>
+        <div style={{ fontSize: 12, color: "var(--muted)" }}>Coverage</div>
         <div style={{ fontSize: 14, fontWeight: 600 }}>
           {covered} of {total} spots
         </div>
@@ -174,6 +172,8 @@ export function App() {
   });
   const [tab, setTab] = useState<Tab>("dispatch");
   const [apiBase, setApiBase] = useState<string>(loadSavedApiBase);
+  const [operationId, setOperationId] = useState<string>(loadSavedOperationId);
+  const [operations, setOperations] = useState<OperationSummary[]>([]);
   const [board, setBoard] = useState<BoardResponse | null>(null);
   const [simResult, setSimResult] = useState<SimulateResponse | null>(null);
   const [busy, setBusy] = useState(false);
@@ -185,17 +185,52 @@ export function App() {
   const [showTech, setShowTech] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
 
-  const [selectedTeam, setSelectedTeam] = useState("team_1");
+  // Field Crew tab
+  const [selectedTeam, setSelectedTeam] = useState("");
   const [crewAutoReplan, setCrewAutoReplan] = useState(true);
 
+  // Report Sighting tab
   const [subKey, setSubKey] = useState(() => `sub_${Date.now()}`);
-  const [areaName, setAreaName] = useState("Kalighat");
-  const [lat, setLat] = useState(22.5204);
-  const [lng, setLng] = useState(88.3422);
-  const [headcount, setHeadcount] = useState(3);
+  const [placeQuery, setPlaceQuery] = useState("");
+  const [areaName, setAreaName] = useState("");
+  const [lat, setLat] = useState(22.5646);
+  const [lng, setLng] = useState(88.3515);
+  const [reportFocus, setReportFocus] = useState<GeoPoint | null>(null);
+  const [headcount, setHeadcount] = useState(2);
   const [tags, setTags] = useState<ReportTag[]>(["elderly", "no_blanket"]);
   const [urgentReport, setUrgentReport] = useState(true);
   const [reportReply, setReportReply] = useState<string | null>(null);
+
+  // Setup Network tab — New City Network wizard
+  const [newOpName, setNewOpName] = useState("Winter Outreach Shift");
+  const [newCity, setNewCity] = useState("New Delhi");
+  const [setupFocus, setSetupFocus] = useState<GeoPoint | null>({ lat: 28.6139, lng: 77.209 });
+  const [pickedSetupPt, setPickedSetupPt] = useState<GeoPoint>({ lat: 28.6315, lng: 77.2167 });
+  const [draftDepotName, setDraftDepotName] = useState("Central Relief Hub");
+  const [draftDepotStock, setDraftDepotStock] = useState(24);
+  const [draftDepots, setDraftDepots] = useState<
+    Array<{ name: string; location: GeoPoint; availableBlankets: number }>
+  >([
+    {
+      name: "Connaught Place Depot",
+      location: { lat: 28.6315, lng: 77.2167 },
+      availableBlankets: 24,
+    },
+  ]);
+  const [draftTeamName, setDraftTeamName] = useState("Van 1");
+  const [draftTeamCap, setDraftTeamCap] = useState(10);
+  const [draftTeamShiftHrs, setDraftTeamShiftHrs] = useState(6);
+  const [draftTeamDepotIdx, setDraftTeamDepotIdx] = useState(0);
+  const [draftTeams, setDraftTeams] = useState<
+    Array<{ name: string; depotIdx: number; vehicleCapacityBlankets: number; shiftHours: number }>
+  >([{ name: "Delhi Van 1", depotIdx: 0, vehicleCapacityBlankets: 12, shiftHours: 6 }]);
+
+  // Expand current network forms
+  const [addDepotName, setAddDepotName] = useState("");
+  const [addDepotStock, setAddDepotStock] = useState(15);
+  const [addTeamName, setAddTeamName] = useState("");
+  const [addTeamDepot, setAddTeamDepot] = useState("");
+  const [addTeamCap, setAddTeamCap] = useState(10);
 
   const toggleTheme = () => {
     const next: Theme = theme === "dark" ? "light" : "dark";
@@ -208,19 +243,35 @@ export function App() {
     }
   };
 
-  const refresh = useCallback(async () => {
+  const loadOperations = useCallback(async () => {
     try {
-      const next = await api.getBoard(apiBase);
-      setBoard(next);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to connect to dispatch server");
+      const res = await api.listOperations(apiBase);
+      setOperations(res.operations);
+    } catch {
+      // ignore transient error; getBoard handles surfacing connection error
     }
   }, [apiBase]);
 
+  const refresh = useCallback(async () => {
+    try {
+      const next = await api.getBoard(apiBase, operationId);
+      setBoard(next);
+      setError(null);
+      if (next.teams.length > 0 && !next.teams.some((t) => t.teamId === selectedTeam)) {
+        setSelectedTeam(next.teams[0]!.teamId);
+      }
+      if (next.depots.length > 0 && !next.depots.some((d) => d.depotId === addTeamDepot)) {
+        setAddTeamDepot(next.depots[0]!.depotId);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to connect to dispatch server");
+    }
+  }, [apiBase, operationId, selectedTeam, addTeamDepot]);
+
   useEffect(() => {
+    void loadOperations();
     void refresh();
-  }, [refresh]);
+  }, [loadOperations, refresh]);
 
   useEffect(() => {
     if (!autoPoll) return;
@@ -228,20 +279,42 @@ export function App() {
     return () => window.clearInterval(id);
   }, [autoPoll, refresh]);
 
+  const switchOperation = (nextOpId: string) => {
+    setOperationId(nextOpId);
+    saveOperationId(nextOpId);
+    setSimResult(null);
+    setSelectedNeedId(null);
+    setFlash(null);
+  };
+
   const needLabelMap = useMemo(() => {
     const m = new Map<string, string>();
     for (const n of board?.needs ?? []) m.set(n.needId, n.label);
     return m;
   }, [board]);
 
-  const labelFor = useCallback((id: string) => needLabelMap.get(id) ?? id, [needLabelMap]);
+  const depotLabelMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const d of board?.depots ?? []) m.set(d.depotId, d.name || d.depotId);
+    return m;
+  }, [board]);
 
-  const act = async (message: string | (() => string), fn: () => Promise<void>) => {
+  const crewLabelMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const t of board?.teams ?? []) m.set(t.teamId, t.name || t.teamId);
+    return m;
+  }, [board]);
+
+  const labelFor = useCallback((id: string) => needLabelMap.get(id) ?? id, [needLabelMap]);
+  const depotName = useCallback((id: string) => depotLabelMap.get(id) ?? id, [depotLabelMap]);
+  const crewName = useCallback((id: string) => crewLabelMap.get(id) ?? id, [crewLabelMap]);
+
+  const act = async (message: string, fn: () => Promise<void>) => {
     setBusy(true);
     setError(null);
     try {
       await fn();
-      setFlash(typeof message === "function" ? message() : message);
+      setFlash(message);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Action failed");
     } finally {
@@ -252,20 +325,32 @@ export function App() {
   const handleSimulate = () => {
     setToolsOpen(false);
     return act(
-      "Field disruption scenario complete: Sealdah delivered, Crew 2 stepped off-shift mid-plan, stale draft blocked, and routes adapted.",
+      "Sample disruption run complete on Kolkata night: Sealdah delivered, Crew 2 went off-shift mid-plan, stale draft blocked, and routes adapted.",
       async () => {
-        const res = await api.simulate(apiBase);
+        const res = await api.simulate(apiBase, DEMO_OPERATION_ID);
+        switchOperation(DEMO_OPERATION_ID);
         setSimResult(res);
         setBoard(res.board);
+        await loadOperations();
       },
     );
+  };
+
+  const handleLoadSample = () => {
+    setToolsOpen(false);
+    return act("Loaded optional Sample Night (Kolkata) with initial routes.", async () => {
+      const res = await api.reset(apiBase, DEMO_OPERATION_ID, true);
+      switchOperation(DEMO_OPERATION_ID);
+      setBoard(res.board);
+      await loadOperations();
+    });
   };
 
   const handleReplan = async () => {
     setBusy(true);
     setError(null);
     try {
-      const res = await api.replan(apiBase);
+      const res = await api.replan(apiBase, operationId);
       setSimResult(null);
       setBoard(res.board);
       const d = res.outcome.diff;
@@ -274,33 +359,33 @@ export function App() {
         d.movedStopIds.length +
         d.removedStopIds.length +
         d.reorderedStopIds.length;
+      const resolveFromResp = (id: string) =>
+        res.board.needs.find((n) => n.needId === id)?.label ?? id;
       if (changed > 0) {
         const parts: string[] = [];
-        if (d.addedStopIds.length) parts.push(`added ${d.addedStopIds.map((id) => res.board.needs.find((n) => n.needId === id)?.label ?? id).join(", ")}`);
-        if (d.movedStopIds.length) parts.push(`moved ${d.movedStopIds.map((id) => res.board.needs.find((n) => n.needId === id)?.label ?? id).join(", ")}`);
-        if (d.removedStopIds.length) parts.push(`waiting: ${d.removedStopIds.map((id) => res.board.needs.find((n) => n.needId === id)?.label ?? id).join(", ")}`);
-        setFlash(`Routes updated (Plan v${res.outcome.committed.planVersion}): ${parts.join(" · ")}.`);
+        if (d.addedStopIds.length)
+          parts.push(`added ${d.addedStopIds.map(resolveFromResp).join(", ")}`);
+        if (d.movedStopIds.length)
+          parts.push(`moved ${d.movedStopIds.map(resolveFromResp).join(", ")}`);
+        if (d.removedStopIds.length)
+          parts.push(`waiting: ${d.removedStopIds.map(resolveFromResp).join(", ")}`);
+        setFlash(
+          `Routes updated (Plan v${res.outcome.committed.planVersion}): ${parts.join(" · ")}.`,
+        );
       } else if (res.board.uncovered.length > 0) {
         setFlash(
-          `Checked routes (Plan v${res.outcome.committed.planVersion}) — ${res.board.uncovered.length} spot(s) remain waiting because active vans or depot stock are at full allocation. Restock a depot or bring an off-shift crew back to fit them.`,
+          `Checked routes (Plan v${res.outcome.committed.planVersion}) — ${res.board.uncovered.length} spot(s) remain waiting because active vans or depot stock are at full allocation. Restock a depot or add a crew under Setup Network.`,
         );
       } else {
-        setFlash(`Routes verified (Plan v${res.outcome.committed.planVersion}) — all locations are covered.`);
+        setFlash(
+          `Routes verified (Plan v${res.outcome.committed.planVersion}) — all reported spots are covered.`,
+        );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Recalculate failed");
     } finally {
       setBusy(false);
     }
-  };
-
-  const handleReset = () => {
-    setToolsOpen(false);
-    return act("Shift reset to starting routes (Plan v1).", async () => {
-      const res = await api.reset(apiBase, true);
-      setSimResult(null);
-      setBoard(res.board);
-    });
   };
 
   const sendEvent = (
@@ -310,7 +395,7 @@ export function App() {
     autoReplan = true,
   ) =>
     act(message, async () => {
-      const res = await api.sendEvent(apiBase, {
+      const res = await api.sendEvent(apiBase, operationId, {
         eventId: `evt_${type.toLowerCase()}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         type,
         payload,
@@ -320,11 +405,35 @@ export function App() {
       setBoard(res.board);
     });
 
+  const handleGeocodeSighting = async () => {
+    const found = await geocodePlace(
+      board?.city && !placeQuery.includes(",") ? `${placeQuery}, ${board.city}` : placeQuery,
+    );
+    if (!found) {
+      setError(`Could not find "${placeQuery}" on OpenStreetMap. Click the map directly or enter lat/lng.`);
+      return;
+    }
+    setError(null);
+    setLat(Number(found.lat.toFixed(5)));
+    setLng(Number(found.lng.toFixed(5)));
+    setReportFocus({ lat: found.lat, lng: found.lng });
+    if (!areaName.trim()) {
+      setAreaName(placeQuery.trim());
+    }
+  };
+
+  const handlePickSightingOnMap = async (pt: GeoPoint) => {
+    setLat(pt.lat);
+    setLng(pt.lng);
+    const guessed = await reverseGeocode(pt.lat, pt.lng);
+    if (guessed) setAreaName(guessed);
+  };
+
   const handleReportSubmit = async (reuseKey: boolean) => {
     const key = reuseKey ? subKey : `sub_${Date.now()}`;
     if (!reuseKey) setSubKey(key);
-    await act("Field sighting logged and routes recalculated.", async () => {
-      const res = await api.submitReport(apiBase, {
+    await act("Field sighting logged and routes updated.", async () => {
+      const res = await api.submitReport(apiBase, operationId, {
         submissionKey: key,
         location: { lat, lng },
         areaName: areaName.trim() || undefined,
@@ -338,18 +447,85 @@ export function App() {
         r.stops.some((s) => s.needId === res.result.needId),
       );
       const resolvedName =
-        res.board.needs.find((n) => n.needId === res.result.needId)?.label ?? areaName;
+        res.board.needs.find((n) => n.needId === res.result.needId)?.label ??
+        (areaName || "Location");
       if (res.result.status === "DUPLICATE") {
         setReportReply(`Already received earlier (duplicate ignored) — linked to ${resolvedName}.`);
       } else if (assignedRun) {
-        setReportReply(
-          `Logged ${resolvedName} and assigned it to ${crewName(assignedRun.teamId)}!`,
-        );
+        const assignedCrew =
+          res.board.teams.find((t) => t.teamId === assignedRun.teamId)?.name ?? assignedRun.teamId;
+        setReportReply(`Logged ${resolvedName} and assigned it to ${assignedCrew}!`);
       } else {
         setReportReply(
-          `Logged ${resolvedName} — currently in Waiting because active vans/depots are full. Restock a depot or bring a crew back on shift to assign it.`,
+          `Logged ${resolvedName} — currently in Waiting because active vans/depots are full. Restock or add a crew in Setup Network.`,
         );
       }
+    });
+  };
+
+  const handleLocateNewCity = async () => {
+    const found = await geocodePlace(newCity);
+    if (!found) {
+      setError(`Could not locate "${newCity}". Click the map directly to place depots.`);
+      return;
+    }
+    setError(null);
+    const pt = { lat: Number(found.lat.toFixed(5)), lng: Number(found.lng.toFixed(5)) };
+    setSetupFocus(pt);
+    setPickedSetupPt(pt);
+  };
+
+  const handleCreateOperation = () =>
+    act(`Created "${newOpName}" in ${newCity}.`, async () => {
+      const res = await api.createOperation(apiBase, {
+        operationName: newOpName.trim() || "Winter Outreach",
+        city: newCity.trim() || "Custom City",
+        depots: draftDepots,
+        teams: draftTeams.map((t) => ({
+          name: t.name,
+          startDepotId: `depot_${t.depotIdx + 1}`,
+          vehicleCapacityBlankets: t.vehicleCapacityBlankets,
+          shiftHours: t.shiftHours,
+        })),
+      });
+      await loadOperations();
+      switchOperation(res.operationId);
+      setBoard(res.board);
+      setTab("dispatch");
+    });
+
+  const handleAddDepotToCurrent = () => {
+    if (!addDepotName.trim()) {
+      setError("Enter a depot name first.");
+      return;
+    }
+    return act(`Added depot "${addDepotName.trim()}" and updated routes.`, async () => {
+      const res = await api.addDepot(apiBase, operationId, {
+        name: addDepotName.trim(),
+        location: pickedSetupPt,
+        availableBlankets: addDepotStock,
+        autoReplan: true,
+      });
+      setBoard(res.board);
+      setAddDepotName("");
+    });
+  };
+
+  const handleAddTeamToCurrent = () => {
+    if (!addTeamName.trim() || !addTeamDepot) {
+      setError("Enter a crew name and starting depot.");
+      return;
+    }
+    return act(`Added crew "${addTeamName.trim()}" and recalculated routes.`, async () => {
+      const res = await api.addTeam(apiBase, operationId, {
+        name: addTeamName.trim(),
+        startDepotId: addTeamDepot,
+        vehicleCapacityBlankets: addTeamCap,
+        shiftHours: 6,
+        autoReplan: true,
+      });
+      setBoard(res.board);
+      setAddTeamName("");
     });
   };
 
@@ -382,6 +558,7 @@ export function App() {
                 ["dispatch", "Live Dispatch"],
                 ["crew", "Volunteer Run"],
                 ["report", "Report Sighting"],
+                ["setup", "Setup Network"],
                 ["journal", "Shift Log"],
               ] as [Tab, string][]
             ).map(([id, label]) => (
@@ -397,6 +574,30 @@ export function App() {
           </nav>
 
           <div className="topbar-right">
+            <select
+              aria-label="Active operation"
+              className="op-select"
+              value={operationId}
+              onChange={(e) => {
+                if (e.target.value === "__NEW__") {
+                  setTab("setup");
+                } else {
+                  switchOperation(e.target.value);
+                }
+              }}
+            >
+              {operations.map((op) => (
+                <option key={op.operationId} value={op.operationId}>
+                  {op.city}: {op.operationName}
+                  {op.isDemo ? " (Sample)" : ""}
+                </option>
+              ))}
+              {!operations.some((o) => o.operationId === operationId) && (
+                <option value={operationId}>{board?.operationName ?? operationId}</option>
+              )}
+              <option value="__NEW__">+ New City Network...</option>
+            </select>
+
             <button
               type="button"
               className="icon-toggle"
@@ -406,31 +607,39 @@ export function App() {
             >
               {theme === "dark" ? "☀" : "☾"}
             </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => setToolsOpen((o) => !o)}
-            >
-              Shift Tools ▾
+
+            <button type="button" className="btn btn-sm" onClick={() => setToolsOpen((o) => !o)}>
+              Demo Options ▾
             </button>
+
             {toolsOpen && (
               <div className="menu-popover">
-                <div className="menu-popover-title">Scenario &amp; Reset</div>
+                <div className="menu-popover-title">Optional Sample Walkthrough</div>
                 <button
                   type="button"
                   className="btn btn-sm btn-warm"
                   disabled={busy}
                   onClick={handleSimulate}
                 >
-                  Simulate Mid-Plan Disruption
+                  Run Kolkata Disruption Demo
                 </button>
                 <button
                   type="button"
                   className="btn btn-sm"
                   disabled={busy}
-                  onClick={handleReset}
+                  onClick={handleLoadSample}
                 >
-                  Reset to Starting Shift
+                  Load / Reset Sample Night
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setToolsOpen(false);
+                    setTab("setup");
+                  }}
+                >
+                  + Build Your Own City Network
                 </button>
               </div>
             )}
@@ -443,14 +652,14 @@ export function App() {
 
         {error && (
           <div className="alert alert-danger">
-            <strong>Cannot reach dispatch server:</strong> {error}{" "}
+            <strong>Notice:</strong> {error}{" "}
             <button
               type="button"
               className="btn btn-sm"
               style={{ marginLeft: 8 }}
               onClick={() => setTab("journal")}
             >
-              Check Server Settings ({apiBase})
+              Server Settings
             </button>
           </div>
         )}
@@ -462,15 +671,17 @@ export function App() {
             <section className="brief-hero anim-in">
               <div>
                 <p className="eyebrow">
-                  <span className="beacon" /> Kolkata Night Operations · Active Shift
+                  <span className="beacon" /> {board?.city ?? "Operations"} ·{" "}
+                  {board?.operationName ?? "Active Shift"}
+                  {board?.isDemo ? " · Sample Dataset" : ""}
                 </p>
                 <h1 className="brief-title">
-                  Coordinating tonight’s <em>blanket outreach</em> across the city.
+                  Coordinating blanket outreach across <em>{board?.city ?? "the city"}.</em>
                 </h1>
                 <p className="brief-sub">
-                  {totalReports} field sightings merged into{" "}
-                  <strong>{board?.needs.length ?? 0} zones</strong> (~{totalPeople} people).
-                  Duplicate sightings strengthen priority without inflating blanket counts.
+                  {board && board.needs.length > 0
+                    ? `${totalReports} field sighting(s) consolidated into ${board.needs.length} zones (~${totalPeople} people).`
+                    : "Your network is ready. Log a street sighting to begin assigning blankets and routes."}
                 </p>
               </div>
 
@@ -480,7 +691,14 @@ export function App() {
                   <button
                     type="button"
                     className="btn btn-warm"
-                    onClick={() => setTab("report")}
+                    onClick={() => {
+                      if (board?.depots[0]) {
+                        setLat(board.depots[0].location.lat);
+                        setLng(board.depots[0].location.lng);
+                        setReportFocus(board.depots[0].location);
+                      }
+                      setTab("report");
+                    }}
                   >
                     + Log Sighting
                   </button>
@@ -506,7 +724,7 @@ export function App() {
                 <div className="num">{totalBlankets}</div>
                 <div className="hint">
                   {(board?.depots ?? [])
-                    .map((d) => `${depotName(d.depotId).replace(" Depot", "")}: ${d.availableBlankets}`)
+                    .map((d) => `${depotName(d.depotId)}: ${d.availableBlankets}`)
                     .join(" · ") || "—"}
                 </div>
               </div>
@@ -524,7 +742,7 @@ export function App() {
               <div className="pulse-tile">
                 <div className="label">Dispatch Version</div>
                 <div className="num">
-                  {board?.currentPlanVersion ? `Plan v${board.currentPlanVersion}` : "—"}
+                  {board?.currentPlanVersion ? `Plan v${board.currentPlanVersion}` : "No plan yet"}
                 </div>
                 <div className="hint">{autoPoll ? "Live sync every 2.5s" : "Sync paused"}</div>
               </div>
@@ -573,9 +791,13 @@ export function App() {
                   <section className="card">
                     <div className="card-head">
                       <h2>Crews &amp; Route Journeys</h2>
-                      <span className="tag">
-                        <span className="beacon" /> {activeCrews} active
-                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setTab("setup")}
+                      >
+                        + Add Crew / Depot
+                      </button>
                     </div>
 
                     {board.teams.map((team) => {
@@ -794,7 +1016,12 @@ export function App() {
                             disabled={busy}
                             onClick={() =>
                               act(`Prioritized ${u.label} and recalculated routes.`, async () => {
-                                const res = await api.reviewNeed(apiBase, u.needId, "PRIORITIZE");
+                                const res = await api.reviewNeed(
+                                  apiBase,
+                                  operationId,
+                                  u.needId,
+                                  "PRIORITIZE",
+                                );
                                 setBoard(res.board);
                               })
                             }
@@ -809,7 +1036,9 @@ export function App() {
 
                 {/* Right Column */}
                 <div className="stack">
-                  <RoutePlot
+                  <CityMap
+                    operationId={operationId}
+                    theme={theme}
                     needs={board.needs}
                     depots={board.depots}
                     plan={board.plan}
@@ -823,114 +1052,131 @@ export function App() {
                       <span className="tag">Max headcount per spot</span>
                     </div>
 
-                    {board.needs.map((n) => {
-                      const highlighted = selectedNeedId === n.needId;
-                      const showMath = openMathId === n.needId;
-                      const urgent =
-                        n.priorityScore >= 5
-                          ? { text: "Urgent", cls: "tag-danger" }
-                          : n.priorityScore >= 3.8
-                            ? { text: "High", cls: "tag-warn" }
-                            : { text: "Standard", cls: "tag" };
+                    {board.needs.length === 0 ? (
+                      <p style={{ margin: 0, fontSize: 13.5, color: "var(--muted)" }}>
+                        No sightings logged yet. Click <strong>+ Log Sighting</strong> to add the
+                        first location.
+                      </p>
+                    ) : (
+                      board.needs.map((n) => {
+                        const highlighted = selectedNeedId === n.needId;
+                        const showMath = openMathId === n.needId;
+                        const urgent =
+                          n.priorityScore >= 5
+                            ? { text: "Urgent", cls: "tag-danger" }
+                            : n.priorityScore >= 3.8
+                              ? { text: "High", cls: "tag-warn" }
+                              : { text: "Standard", cls: "tag" };
 
-                      return (
-                        <div
-                          key={n.needId}
-                          className={`need-card ${highlighted ? "highlighted" : ""}`}
-                          onClick={() => setSelectedNeedId(highlighted ? null : n.needId)}
-                          style={{ cursor: "pointer" }}
-                        >
-                          <div className="need-head">
-                            <div>
-                              <strong>{n.label}</strong>{" "}
-                              <span className={`tag ${urgent.cls}`} style={{ marginLeft: 4 }}>
-                                {urgent.text}
-                              </span>
-                              {n.fulfillmentStatus === "COMPLETED" && (
-                                <span className="tag tag-good" style={{ marginLeft: 4 }}>
-                                  Reached
+                        return (
+                          <div
+                            key={n.needId}
+                            className={`need-card ${highlighted ? "highlighted" : ""}`}
+                            onClick={() => setSelectedNeedId(highlighted ? null : n.needId)}
+                            style={{ cursor: "pointer" }}
+                          >
+                            <div className="need-head">
+                              <div>
+                                <strong>{n.label}</strong>{" "}
+                                <span className={`tag ${urgent.cls}`} style={{ marginLeft: 4 }}>
+                                  {urgent.text}
                                 </span>
-                              )}
-                              {n.reviewStatus === "DISMISSED" && (
-                                <span className="tag tag-warn" style={{ marginLeft: 4 }}>
-                                  Skipped
-                                </span>
-                              )}
-                            </div>
+                                {n.fulfillmentStatus === "COMPLETED" && (
+                                  <span className="tag tag-good" style={{ marginLeft: 4 }}>
+                                    Reached
+                                  </span>
+                                )}
+                                {n.reviewStatus === "DISMISSED" && (
+                                  <span className="tag tag-warn" style={{ marginLeft: 4 }}>
+                                    Skipped
+                                  </span>
+                                )}
+                              </div>
 
-                            <div
-                              style={{ display: "flex", gap: 6 }}
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => setOpenMathId(showMath ? null : n.needId)}
+                              <div
+                                style={{ display: "flex", gap: 6 }}
+                                onClick={(e) => e.stopPropagation()}
                               >
-                                {showMath ? "Hide" : "Why?"}
-                              </button>
-                              {n.reviewStatus !== "DISMISSED" ? (
                                 <button
                                   type="button"
                                   className="btn btn-sm"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    act(`Skipped ${n.label} and updated routes.`, async () => {
-                                      const res = await api.reviewNeed(apiBase, n.needId, "DISMISS");
-                                      setBoard(res.board);
-                                    })
-                                  }
+                                  onClick={() => setOpenMathId(showMath ? null : n.needId)}
                                 >
-                                  Skip
+                                  {showMath ? "Hide" : "Why?"}
                                 </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-warm"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    act(`Restored ${n.label} and updated routes.`, async () => {
-                                      const res = await api.reviewNeed(apiBase, n.needId, "VERIFY");
-                                      setBoard(res.board);
-                                    })
-                                  }
-                                >
-                                  Restore
-                                </button>
-                              )}
+                                {n.reviewStatus !== "DISMISSED" ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      act(`Skipped ${n.label} and updated routes.`, async () => {
+                                        const res = await api.reviewNeed(
+                                          apiBase,
+                                          operationId,
+                                          n.needId,
+                                          "DISMISS",
+                                        );
+                                        setBoard(res.board);
+                                      })
+                                    }
+                                  >
+                                    Skip
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-warm"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      act(`Restored ${n.label} and updated routes.`, async () => {
+                                        const res = await api.reviewNeed(
+                                          apiBase,
+                                          operationId,
+                                          n.needId,
+                                          "VERIFY",
+                                        );
+                                        setBoard(res.board);
+                                      })
+                                    }
+                                  >
+                                    Restore
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                          </div>
 
-                          <div style={{ fontSize: 12.5, color: "var(--ink-2)", marginTop: 4 }}>
-                            <strong>{n.blanketsRequired} blankets</strong> ({n.reportIds.length}{" "}
-                            sighting{n.reportIds.length === 1 ? "" : "s"} merged)
-                            {n.tags.length > 0 && ` · ${n.tags.map((t) => TAG_LABELS[t]).join(", ")}`}
-                          </div>
-
-                          {showMath && (
-                            <div
-                              className="anim-in"
-                              onClick={(e) => e.stopPropagation()}
-                              style={{
-                                marginTop: 8,
-                                padding: "8px 10px",
-                                borderRadius: 9,
-                                background: "var(--surface-2)",
-                                fontSize: 12,
-                                color: "var(--ink-2)",
-                              }}
-                            >
-                              Priority score <strong>{n.priorityScore.toFixed(2)}</strong> =
-                              vulnerability ({n.priorityBreakdown.vulnerability?.toFixed(1)}) ×
-                              corroboration ({n.priorityBreakdown.corroboration?.toFixed(2)}) × wait
-                              time ({n.priorityBreakdown.ageFactor?.toFixed(2)}) × cold factor (
-                              {n.priorityBreakdown.coldFactor?.toFixed(1)}). Triage heuristic—not
-                              medical triage.
+                            <div style={{ fontSize: 12.5, color: "var(--ink-2)", marginTop: 4 }}>
+                              <strong>{n.blanketsRequired} blankets</strong> ({n.reportIds.length}{" "}
+                              sighting{n.reportIds.length === 1 ? "" : "s"} merged)
+                              {n.tags.length > 0 &&
+                                ` · ${n.tags.map((t) => TAG_LABELS[t]).join(", ")}`}
                             </div>
-                          )}
-                        </div>
-                      );
-                    })}
+
+                            {showMath && (
+                              <div
+                                className="anim-in"
+                                onClick={(e) => e.stopPropagation()}
+                                style={{
+                                  marginTop: 8,
+                                  padding: "8px 10px",
+                                  borderRadius: 9,
+                                  background: "var(--surface-2)",
+                                  fontSize: 12,
+                                  color: "var(--ink-2)",
+                                }}
+                              >
+                                Priority score <strong>{n.priorityScore.toFixed(2)}</strong> =
+                                vulnerability ({n.priorityBreakdown.vulnerability?.toFixed(1)}) ×
+                                corroboration ({n.priorityBreakdown.corroboration?.toFixed(2)}) ×
+                                wait time ({n.priorityBreakdown.ageFactor?.toFixed(2)}) × cold
+                                factor ({n.priorityBreakdown.coldFactor?.toFixed(1)}).
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
                   </section>
                 </div>
               </div>
@@ -940,7 +1186,7 @@ export function App() {
 
         {/* TAB 2: VOLUNTEER RUN */}
         {tab === "crew" && board && (
-          <section className="card anim-in" style={{ maxWidth: 540 }}>
+          <section className="card anim-in" style={{ maxWidth: 560 }}>
             <div className="card-head">
               <div>
                 <p className="eyebrow">For Drivers &amp; Walkers</p>
@@ -1039,157 +1285,495 @@ export function App() {
           </section>
         )}
 
-        {/* TAB 3: REPORT SIGHTING */}
-        {tab === "report" && (
-          <section className="card form-wrap anim-in">
-            <div className="card-head">
-              <div>
-                <p className="eyebrow">Community &amp; Field Intake</p>
-                <h2 style={{ margin: 0, fontSize: 20 }}>Log a Cold-Weather Sighting</h2>
+        {/* TAB 3: REPORT SIGHTING (CITY-AGNOSTIC WITH REAL MAP PICKING) */}
+        {tab === "report" && board && (
+          <div className="workspace anim-in">
+            <section className="card">
+              <div className="card-head">
+                <div>
+                  <p className="eyebrow">Community &amp; Field Intake · {board.city}</p>
+                  <h2 style={{ margin: 0, fontSize: 20 }}>Log a Cold-Weather Sighting</h2>
+                </div>
+                <span className="tag">Anonymous · No sign-up</span>
               </div>
-              <span className="tag">Anonymous · No sign-up</span>
-            </div>
-            <p style={{ marginTop: 0, fontSize: 13.5, color: "var(--ink-2)" }}>
-              Report people sleeping rough without blankets. Reports within 50m merge into the same
-              zone automatically so crews aren’t dispatched twice.
-            </p>
 
-            <div className="field">
-              <label>Neighborhood / Landmark Name</label>
-              <input
-                value={areaName}
-                placeholder="e.g. Kalighat Temple Gate, Park Circus..."
-                onChange={(e) => setAreaName(e.target.value)}
-              />
-            </div>
-
-            <div className="field">
-              <label>Kolkata Neighborhood Quick-Select</label>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                {KOLKATA_ZONES.map((z) => (
-                  <button
-                    key={z.name}
-                    type="button"
-                    className={`btn btn-sm ${areaName === z.name ? "btn-warm" : ""}`}
-                    onClick={() => {
-                      setAreaName(z.name);
-                      setLat(z.lat);
-                      setLng(z.lng);
-                    }}
-                  >
-                    {z.name}
+              <div className="field">
+                <label>Search any street, station, or area (OpenStreetMap)</label>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input
+                    value={placeQuery}
+                    placeholder={`e.g. Connaught Place, ${board.city}`}
+                    onChange={(e) => setPlaceQuery(e.target.value)}
+                  />
+                  <button type="button" className="btn" onClick={handleGeocodeSighting}>
+                    Find on Map
                   </button>
-                ))}
+                </div>
               </div>
-            </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
               <div className="field">
-                <label>Approximate Latitude</label>
+                <label>Neighborhood / Landmark Name</label>
                 <input
-                  type="number"
-                  step="0.0001"
-                  value={lat}
-                  onChange={(e) => setLat(Number(e.target.value))}
+                  value={areaName}
+                  placeholder="Auto-filled on map click, or type landmark"
+                  onChange={(e) => setAreaName(e.target.value)}
                 />
               </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                <div className="field">
+                  <label>Latitude</label>
+                  <input
+                    type="number"
+                    step="0.0001"
+                    value={lat}
+                    onChange={(e) => setLat(Number(e.target.value))}
+                  />
+                </div>
+                <div className="field">
+                  <label>Longitude</label>
+                  <input
+                    type="number"
+                    step="0.0001"
+                    value={lng}
+                    onChange={(e) => setLng(Number(e.target.value))}
+                  />
+                </div>
+              </div>
+
               <div className="field">
-                <label>Approximate Longitude</label>
+                <label>Estimated people needing blankets</label>
                 <input
                   type="number"
-                  step="0.0001"
-                  value={lng}
-                  onChange={(e) => setLng(Number(e.target.value))}
+                  min={1}
+                  max={20}
+                  value={headcount}
+                  onChange={(e) => setHeadcount(Number(e.target.value))}
                 />
               </div>
-            </div>
 
-            <div className="field">
-              <label>Estimated people needing blankets</label>
-              <input
-                type="number"
-                min={1}
-                max={20}
-                value={headcount}
-                onChange={(e) => setHeadcount(Number(e.target.value))}
-              />
-            </div>
-
-            <div className="field">
-              <label>Observed situation</label>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                {ALL_TAGS.map((t) => {
-                  const active = tags.includes(t);
-                  return (
-                    <button
-                      key={t}
-                      type="button"
-                      className={`btn btn-sm ${active ? "btn-warm" : ""}`}
-                      onClick={() =>
-                        setTags((prev) =>
-                          prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t],
-                        )
-                      }
-                    >
-                      {TAG_LABELS[t]}
-                    </button>
-                  );
-                })}
+              <div className="field">
+                <label>Observed situation</label>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {ALL_TAGS.map((t) => {
+                    const active = tags.includes(t);
+                    return (
+                      <button
+                        key={t}
+                        type="button"
+                        className={`btn btn-sm ${active ? "btn-warm" : ""}`}
+                        onClick={() =>
+                          setTags((prev) =>
+                            prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t],
+                          )
+                        }
+                      >
+                        {TAG_LABELS[t]}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
 
-            <label
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                fontSize: 13.5,
-                color: "var(--ink-2)",
-                marginBottom: 14,
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={urgentReport}
-                onChange={(e) => setUrgentReport(e.target.checked)}
-              />
-              Mark as urgent (exposed for hours — prioritize ahead of lower-urgency stops)
-            </label>
-
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
-              <button
-                type="button"
-                className="btn btn-warm"
-                disabled={busy}
-                onClick={() => handleReportSubmit(false)}
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 13.5,
+                  color: "var(--ink-2)",
+                  marginBottom: 14,
+                }}
               >
-                Submit Sighting &amp; Assign
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={busy}
-                onClick={() => handleReportSubmit(true)}
-              >
-                Re-send Same Submission
-              </button>
-            </div>
+                <input
+                  type="checkbox"
+                  checked={urgentReport}
+                  onChange={(e) => setUrgentReport(e.target.checked)}
+                />
+                Mark as urgent (exposed for hours — prioritize ahead of lower-urgency stops)
+              </label>
 
-            {reportReply && (
-              <div className="alert alert-good" style={{ marginTop: 14, marginBottom: 0 }}>
-                {reportReply}
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-warm"
+                  disabled={busy}
+                  onClick={() => handleReportSubmit(false)}
+                >
+                  Submit Sighting &amp; Assign
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => handleReportSubmit(true)}
+                >
+                  Re-send Same Submission
+                </button>
               </div>
-            )}
-          </section>
+
+              {reportReply && (
+                <div className="alert alert-good" style={{ marginTop: 14, marginBottom: 0 }}>
+                  {reportReply}
+                </div>
+              )}
+            </section>
+
+            <CityMap
+              operationId={operationId}
+              theme={theme}
+              needs={board.needs}
+              depots={board.depots}
+              plan={board.plan}
+              selectedNeedId={selectedNeedId}
+              onSelectNeed={setSelectedNeedId}
+              pickedPoint={{ lat, lng }}
+              onPickPoint={handlePickSightingOnMap}
+              focusCenter={reportFocus}
+              height={460}
+              title="Click Anywhere to Pin Sighting"
+              subtitle="Click street map to set exact coordinates"
+            />
+          </div>
         )}
 
-        {/* TAB 4: SHIFT LOG & SETTINGS */}
+        {/* TAB 4: SETUP NETWORK (CREATE ANY CITY / ADD DEPOTS & CREWS) */}
+        {tab === "setup" && (
+          <div className="workspace anim-in">
+            <div className="stack">
+              <section className="card">
+                <div className="card-head">
+                  <div>
+                    <p className="eyebrow">New City / Outreach Network</p>
+                    <h2 style={{ margin: 0, fontSize: 20 }}>Launch Your Own Network</h2>
+                  </div>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                  <div className="field">
+                    <label>Operation / Shift Name</label>
+                    <input value={newOpName} onChange={(e) => setNewOpName(e.target.value)} />
+                  </div>
+                  <div className="field">
+                    <label>City</label>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input value={newCity} onChange={(e) => setNewCity(e.target.value)} />
+                      <button type="button" className="btn btn-sm" onClick={handleLocateNewCity}>
+                        Locate
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    borderTop: "1px solid var(--line)",
+                    paddingTop: 12,
+                    marginTop: 4,
+                    marginBottom: 12,
+                  }}
+                >
+                  <strong style={{ fontSize: 13.5 }}>
+                    Depots ({draftDepots.length}) — click the map on the right to pick coordinates
+                  </strong>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1.4fr 0.7fr auto",
+                      gap: 8,
+                      marginTop: 8,
+                    }}
+                  >
+                    <input
+                      placeholder="Depot name"
+                      value={draftDepotName}
+                      onChange={(e) => setDraftDepotName(e.target.value)}
+                      style={{
+                        background: "var(--ground)",
+                        border: "1px solid var(--line-strong)",
+                        color: "var(--ink)",
+                        padding: "7px 10px",
+                        borderRadius: 8,
+                      }}
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      value={draftDepotStock}
+                      onChange={(e) => setDraftDepotStock(Number(e.target.value))}
+                      title="Blankets in stock"
+                      style={{
+                        background: "var(--ground)",
+                        border: "1px solid var(--line-strong)",
+                        color: "var(--ink)",
+                        padding: "7px 10px",
+                        borderRadius: 8,
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        if (!draftDepotName.trim()) return;
+                        setDraftDepots((prev) => [
+                          ...prev,
+                          {
+                            name: draftDepotName.trim(),
+                            location: pickedSetupPt,
+                            availableBlankets: draftDepotStock,
+                          },
+                        ]);
+                        setDraftDepotName("");
+                      }}
+                    >
+                      + Add Depot
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>
+                    Pinned coords: {pickedSetupPt.lat.toFixed(4)}, {pickedSetupPt.lng.toFixed(4)}
+                  </div>
+                  {draftDepots.map((d, idx) => (
+                    <div key={idx} className="stop-row">
+                      <span>
+                        <strong>{d.name}</strong> · {d.availableBlankets} blankets (
+                        {d.location.lat.toFixed(3)}, {d.location.lng.toFixed(3)})
+                      </span>
+                      {draftDepots.length > 1 && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() =>
+                            setDraftDepots((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div style={{ borderTop: "1px solid var(--line)", paddingTop: 12 }}>
+                  <strong style={{ fontSize: 13.5 }}>Volunteer Crews ({draftTeams.length})</strong>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1.1fr 1fr 0.6fr 0.6fr auto",
+                      gap: 6,
+                      marginTop: 8,
+                    }}
+                  >
+                    <input
+                      placeholder="Crew name"
+                      value={draftTeamName}
+                      onChange={(e) => setDraftTeamName(e.target.value)}
+                      style={{
+                        background: "var(--ground)",
+                        border: "1px solid var(--line-strong)",
+                        color: "var(--ink)",
+                        padding: "7px 8px",
+                        borderRadius: 8,
+                      }}
+                    />
+                    <select
+                      value={draftTeamDepotIdx}
+                      onChange={(e) => setDraftTeamDepotIdx(Number(e.target.value))}
+                      style={{
+                        background: "var(--ground)",
+                        border: "1px solid var(--line-strong)",
+                        color: "var(--ink)",
+                        padding: "7px 8px",
+                        borderRadius: 8,
+                      }}
+                    >
+                      {draftDepots.map((d, i) => (
+                        <option key={i} value={i}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      min={1}
+                      value={draftTeamCap}
+                      onChange={(e) => setDraftTeamCap(Number(e.target.value))}
+                      title="Van capacity (blankets)"
+                      style={{
+                        background: "var(--ground)",
+                        border: "1px solid var(--line-strong)",
+                        color: "var(--ink)",
+                        padding: "7px 8px",
+                        borderRadius: 8,
+                      }}
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      value={draftTeamShiftHrs}
+                      onChange={(e) => setDraftTeamShiftHrs(Number(e.target.value))}
+                      title="Shift hours"
+                      style={{
+                        background: "var(--ground)",
+                        border: "1px solid var(--line-strong)",
+                        color: "var(--ink)",
+                        padding: "7px 8px",
+                        borderRadius: 8,
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        if (!draftTeamName.trim()) return;
+                        setDraftTeams((prev) => [
+                          ...prev,
+                          {
+                            name: draftTeamName.trim(),
+                            depotIdx: Math.min(draftTeamDepotIdx, draftDepots.length - 1),
+                            vehicleCapacityBlankets: draftTeamCap,
+                            shiftHours: draftTeamShiftHrs,
+                          },
+                        ]);
+                        setDraftTeamName("");
+                      }}
+                    >
+                      + Add
+                    </button>
+                  </div>
+
+                  {draftTeams.map((t, idx) => (
+                    <div key={idx} className="stop-row">
+                      <span>
+                        <strong>{t.name}</strong> · from{" "}
+                        {draftDepots[t.depotIdx]?.name ?? "Depot 1"} · cap{" "}
+                        {t.vehicleCapacityBlankets} · {t.shiftHours}h shift
+                      </span>
+                      {draftTeams.length > 1 && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() =>
+                            setDraftTeams((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div style={{ marginTop: 14 }}>
+                  <button
+                    type="button"
+                    className="btn btn-warm"
+                    disabled={busy}
+                    onClick={handleCreateOperation}
+                  >
+                    Launch New City Operation
+                  </button>
+                </div>
+              </section>
+
+              {board && (
+                <section className="card">
+                  <div className="card-head">
+                    <h3>Expand Current Network ({board.operationName})</h3>
+                  </div>
+                  <div className="field">
+                    <label>Add Depot at pinned map coords ({pickedSetupPt.lat.toFixed(4)}, {pickedSetupPt.lng.toFixed(4)})</label>
+                    <div style={{ display: "grid", gridTemplateColumns: "1.4fr 0.7fr auto", gap: 8 }}>
+                      <input
+                        placeholder="New depot name"
+                        value={addDepotName}
+                        onChange={(e) => setAddDepotName(e.target.value)}
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        value={addDepotStock}
+                        onChange={(e) => setAddDepotStock(Number(e.target.value))}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-warm"
+                        disabled={busy}
+                        onClick={handleAddDepotToCurrent}
+                      >
+                        + Add Depot
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Add Volunteer Crew to {board.operationName}</label>
+                    <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr 0.6fr auto", gap: 8 }}>
+                      <input
+                        placeholder="Crew name"
+                        value={addTeamName}
+                        onChange={(e) => setAddTeamName(e.target.value)}
+                      />
+                      <select
+                        value={addTeamDepot}
+                        onChange={(e) => setAddTeamDepot(e.target.value)}
+                      >
+                        {board.depots.map((d) => (
+                          <option key={d.depotId} value={d.depotId}>
+                            {depotName(d.depotId)}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="number"
+                        min={1}
+                        value={addTeamCap}
+                        onChange={(e) => setAddTeamCap(Number(e.target.value))}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-warm"
+                        disabled={busy}
+                        onClick={handleAddTeamToCurrent}
+                      >
+                        + Add Crew
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              )}
+            </div>
+
+            <CityMap
+              operationId={`setup_${newCity}`}
+              theme={theme}
+              needs={[]}
+              depots={draftDepots.map((d, i) => ({
+                depotId: `draft_${i}`,
+                name: d.name,
+                location: d.location,
+                onHandBlankets: d.availableBlankets,
+                reservedBlankets: 0,
+                availableBlankets: d.availableBlankets,
+              }))}
+              plan={null}
+              selectedNeedId={null}
+              pickedPoint={pickedSetupPt}
+              onPickPoint={setPickedSetupPt}
+              focusCenter={setupFocus}
+              height={500}
+              title="Click Map to Place Depots"
+              subtitle={`Centered on ${newCity} · Click anywhere for coordinates`}
+            />
+          </div>
+        )}
+
+        {/* TAB 5: SHIFT LOG & SETTINGS */}
         {tab === "journal" && (
           <div className="stack anim-in">
             <section className="card">
               <div className="card-head">
                 <div>
-                  <p className="eyebrow">Shift Journal</p>
+                  <p className="eyebrow">Shift Journal · {board?.operationName}</p>
                   <h2 style={{ margin: 0, fontSize: 20 }}>What Happened Tonight</h2>
                 </div>
                 <button
@@ -1266,8 +1850,8 @@ export function App() {
 
         <footer className="footnote">
           <span>
-            Sample Kolkata outreach dataset · Travel times are straight-line estimates, not
-            turn-by-turn navigation.
+            {board?.syntheticDataNotice ??
+              "Travel times are straight-line estimates, not turn-by-turn navigation."}
           </span>
           <span>Decision-support triage — human coordinators approve dispatch.</span>
         </footer>

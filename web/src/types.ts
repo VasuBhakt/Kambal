@@ -10,9 +10,18 @@ export interface GeoPoint {
   lng: number;
 }
 
+export interface OperationSummary {
+  operationId: string;
+  operationName: string;
+  city: string;
+  isDemo: boolean;
+  createdAt: string;
+}
+
 export interface BoardNeed {
   needId: string;
   label: string;
+  areaName?: string;
   location: GeoPoint;
   headcountEstimate: number;
   blanketsRequired: number;
@@ -28,6 +37,7 @@ export interface BoardNeed {
 
 export interface Depot {
   depotId: string;
+  name?: string;
   location: GeoPoint;
   onHandBlankets: number;
   reservedBlankets: number;
@@ -36,6 +46,7 @@ export interface Depot {
 
 export interface VolunteerTeam {
   teamId: string;
+  name?: string;
   startDepotId: string;
   vehicleCapacityBlankets: number;
   shiftEndsAt: string;
@@ -106,6 +117,9 @@ export interface LogEntry {
 
 export interface BoardResponse {
   operationId: string;
+  operationName: string;
+  city: string;
+  isDemo: boolean;
   asOf: string;
   stateRevision: number;
   currentPlanVersion: number;

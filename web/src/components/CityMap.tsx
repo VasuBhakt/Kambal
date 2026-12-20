@@ -1,0 +1,241 @@
+import { useEffect, useRef } from "react";
+import L from "leaflet";
+import type { BoardNeed, Depot, GeoPoint, PlanCandidate } from "../types";
+
+const TEAM_COLORS = ["#38bdf8", "#818cf8", "#2dd4bf", "#f59e0b", "#f472b6"];
+
+interface Props {
+  operationId: string;
+  theme: "light" | "dark";
+  needs: BoardNeed[];
+  depots: Depot[];
+  plan: PlanCandidate | null;
+  selectedNeedId: string | null;
+  onSelectNeed?: (needId: string | null) => void;
+  pickedPoint?: GeoPoint | null;
+  onPickPoint?: (pt: GeoPoint) => void;
+  focusCenter?: GeoPoint | null;
+  height?: number;
+  title?: string;
+  subtitle?: string;
+}
+
+export function CityMap({
+  operationId,
+  theme,
+  needs,
+  depots,
+  plan,
+  selectedNeedId,
+  onSelectNeed,
+  pickedPoint,
+  onPickPoint,
+  focusCenter,
+  height = 370,
+  title = "Live Street Map",
+  subtitle = "Real coordinates · Solid = delivered · Dashed = active",
+}: Props) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const tileRef = useRef<L.TileLayer | null>(null);
+  const layerRef = useRef<L.LayerGroup | null>(null);
+  const fittedOpRef = useRef<string | null>(null);
+  const onPickRef = useRef(onPickPoint);
+  onPickRef.current = onPickPoint;
+
+  // Initialize Leaflet map once
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+    const map = L.map(containerRef.current, {
+      center: [22.56, 88.36],
+      zoom: 12,
+      zoomControl: true,
+    });
+    const layer = L.layerGroup().addTo(map);
+    map.on("click", (e: L.LeafletMouseEvent) => {
+      onPickRef.current?.({
+        lat: Number(e.latlng.lat.toFixed(5)),
+        lng: Number(e.latlng.lng.toFixed(5)),
+      });
+    });
+    mapRef.current = map;
+    layerRef.current = layer;
+
+    return () => {
+      map.remove();
+      mapRef.current = null;
+      tileRef.current = null;
+      layerRef.current = null;
+    };
+  }, []);
+
+  // Swap CartoDB street tiles for light vs dark theme
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (tileRef.current) {
+      map.removeLayer(tileRef.current);
+    }
+    const url =
+      theme === "dark"
+        ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+        : "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png";
+    tileRef.current = L.tileLayer(url, {
+      attribution: "&copy; OpenStreetMap &copy; CARTO",
+      maxZoom: 19,
+    }).addTo(map);
+  }, [theme]);
+
+  // Center explicitly when user searches a city/place
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !focusCenter) return;
+    map.setView([focusCenter.lat, focusCenter.lng], 13, { animate: true });
+  }, [focusCenter]);
+
+  // Render routes, depots, needs, and picked pin
+  useEffect(() => {
+    const map = mapRef.current;
+    const layer = layerRef.current;
+    if (!map || !layer) return;
+
+    layer.clearLayers();
+    const needMap = new Map(needs.map((n) => [n.needId, n]));
+    const depotMap = new Map(depots.map((d) => [d.depotId, d]));
+    const uncoveredSet = new Set((plan?.uncovered ?? []).map((u) => u.needId));
+
+    // Routes
+    (plan?.runs ?? []).forEach((run, idx) => {
+      const depot = depotMap.get(run.depotId);
+      if (!depot || run.stops.length === 0) return;
+      const color = TEAM_COLORS[idx % TEAM_COLORS.length]!;
+      const depotLL: L.LatLngExpression = [depot.location.lat, depot.location.lng];
+
+      const doneLLs = run.stops
+        .filter((s) => s.status === "DONE")
+        .map((s) => needMap.get(s.needId))
+        .filter((n): n is BoardNeed => Boolean(n))
+        .map((n): L.LatLngExpression => [n.location.lat, n.location.lng]);
+
+      const openLLs = run.stops
+        .filter((s) => s.status !== "DONE")
+        .map((s) => needMap.get(s.needId))
+        .filter((n): n is BoardNeed => Boolean(n))
+        .map((n): L.LatLngExpression => [n.location.lat, n.location.lng]);
+
+      if (doneLLs.length > 0) {
+        L.polyline([depotLL, ...doneLLs], {
+          color: "#2dd4bf",
+          weight: 3.5,
+          opacity: 0.75,
+        }).addTo(layer);
+      }
+
+      const crewPos = doneLLs.length > 0 ? doneLLs[doneLLs.length - 1]! : depotLL;
+      if (openLLs.length > 0) {
+        L.polyline([crewPos, ...openLLs], {
+          color,
+          weight: 3.2,
+          opacity: 0.9,
+          dashArray: "7 6",
+        }).addTo(layer);
+      }
+    });
+
+    // Needs
+    for (const n of needs) {
+      const done = n.fulfillmentStatus === "COMPLETED";
+      const uncovered = uncoveredSet.has(n.needId);
+      const selected = selectedNeedId === n.needId;
+      const color = done ? "#2dd4bf" : uncovered ? "#fb7185" : "#38bdf8";
+
+      const marker = L.circleMarker([n.location.lat, n.location.lng], {
+        radius: selected ? 9 : 6.5,
+        color: selected ? "#ffffff" : "#0f172a",
+        weight: selected ? 2.5 : 1.5,
+        fillColor: color,
+        fillOpacity: 0.95,
+      }).addTo(layer);
+
+      marker.bindTooltip(`${n.label} (${n.blanketsRequired})`, {
+        direction: "top",
+        offset: [0, -6],
+      });
+      marker.on("click", () => onSelectNeed?.(selected ? null : n.needId));
+    }
+
+    // Depots
+    for (const d of depots) {
+      const name = d.name || d.depotId;
+      const icon = L.divIcon({
+        className: "depot-map-pin",
+        html: `<div class="depot-pin-box" title="${name}">${d.availableBlankets}</div>`,
+        iconSize: [26, 26],
+        iconAnchor: [13, 13],
+      });
+      L.marker([d.location.lat, d.location.lng], { icon })
+        .bindTooltip(`${name} · ${d.availableBlankets} blankets`, { direction: "top" })
+        .addTo(layer);
+    }
+
+    // Picked point marker (when creating depot or sighting)
+    if (pickedPoint) {
+      L.circleMarker([pickedPoint.lat, pickedPoint.lng], {
+        radius: 9,
+        color: "#ffffff",
+        weight: 2.5,
+        fillColor: "#f59e0b",
+        fillOpacity: 0.95,
+      })
+        .bindTooltip(`Selected (${pickedPoint.lat.toFixed(4)}, ${pickedPoint.lng.toFixed(4)})`)
+        .addTo(layer);
+    }
+
+    // Fit bounds once when switching operations (or when first depots/needs arrive)
+    const pts: L.LatLngExpression[] = [
+      ...depots.map((d): L.LatLngExpression => [d.location.lat, d.location.lng]),
+      ...needs.map((n): L.LatLngExpression => [n.location.lat, n.location.lng]),
+    ];
+    if (pts.length > 0 && fittedOpRef.current !== operationId) {
+      fittedOpRef.current = operationId;
+      map.fitBounds(L.latLngBounds(pts), { padding: [36, 36], maxZoom: 14 });
+    }
+  }, [operationId, needs, depots, plan, selectedNeedId, pickedPoint, onSelectNeed]);
+
+  return (
+    <div className="card anim-in delay-1">
+      <div className="card-head">
+        <h3>{title}</h3>
+        <span className="tag">
+          <span className="beacon" /> {subtitle}
+        </span>
+      </div>
+
+      <div
+        ref={containerRef}
+        className="leaflet-frame"
+        style={{ height, width: "100%", borderRadius: 14, overflow: "hidden" }}
+      />
+
+      <div className="legend">
+        <span>
+          <i className="dot" style={{ background: "#38bdf8" }} /> Depot / Route 1
+        </span>
+        <span>
+          <i className="dot" style={{ background: "#818cf8" }} /> Route 2
+        </span>
+        <span>
+          <i className="dot" style={{ background: "#2dd4bf" }} /> Delivered / Route 3
+        </span>
+        <span>
+          <i className="dot" style={{ background: "#fb7185" }} /> Waiting
+        </span>
+        {onPickPoint && (
+          <span>
+            <i className="dot" style={{ background: "#f59e0b" }} /> Click map to set location
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -904,6 +904,38 @@ body {
   border-bottom: 0;
 }
 
+.leaflet-frame {
+  position: relative;
+  z-index: 1;
+  border: 1px solid var(--line);
+}
+
+.depot-pin-box {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: linear-gradient(135deg, #0284c7, #2563eb);
+  color: #ffffff;
+  border: 2px solid #ffffff;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.op-select {
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  padding: 6px 10px;
+  border-radius: 9px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  max-width: 210px;
+}
+
 .footnote {
   margin-top: 28px;
   padding-top: 16px;
