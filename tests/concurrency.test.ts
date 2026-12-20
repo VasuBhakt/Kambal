@@ -4,6 +4,7 @@ import { DEFAULT_PLANNER_CONFIG as CFG, planDispatch } from "../src/planner/plan
 import { replan, StalePlanRetriesExhausted } from "../src/service/replan.js";
 import { buildSeedSnapshot, OPERATION_ID } from "../src/sim/seed.js";
 import { InMemoryOperationStore } from "../src/store/memory.js";
+import { assertFeasible } from "./helpers.js";
 
 const ev = (id: string, type: DomainEvent["type"], payload: Record<string, unknown>): DomainEvent => ({
   eventId: id, operationId: OPERATION_ID, type, occurredAt: "x", payload,
@@ -101,5 +102,91 @@ describe("idempotent events", () => {
       store.applyEvent(ev("p3", "VOLUNTEER_UNAVAILABLE", { teamId: "team_3" })),
     ]);
     expect(results.every((r) => r.status === "APPLIED")).toBe(true);
+  });
+
+  it("reserves stock atomically on claimRun, handles conflicts, STOP_DONE, and VOLUNTEER_UNAVAILABLE", async () => {
+    const store = fresh();
+    const { committed } = await replan(store, planDispatch, CFG);
+    const run = committed.runs.find((r) => r.stops.length > 0)!;
+    const runQty = run.stops.reduce((a, s) => a + s.blanketsToDeliver, 0);
+    const snap0 = await store.readSnapshot();
+    const depot0 = snap0.depots.find((d) => d.depotId === run.depotId)!;
+
+    // Wrong plan version fails with STALE_PLAN
+    const stale = await store.claimRun({
+      runId: run.runId,
+      claimId: "c_stale",
+      expectedPlanVersion: committed.planVersion + 1,
+    });
+    expect(stale).toMatchObject({ status: "CONFLICT", code: "STALE_PLAN" });
+
+    // Competing claims on same run: only one succeeds
+    const [a, b] = await Promise.all([
+      store.claimRun({
+        runId: run.runId,
+        claimId: "c_race_1",
+        expectedPlanVersion: committed.planVersion,
+      }),
+      store.claimRun({
+        runId: run.runId,
+        claimId: "c_race_2",
+        expectedPlanVersion: committed.planVersion,
+      }),
+    ]);
+    const won = [a, b].filter((r) => r.status === "CLAIMED");
+    const lost = [a, b].filter((r) => r.status === "CONFLICT");
+    expect(won).toHaveLength(1);
+    expect(lost).toHaveLength(1);
+    expect(lost[0]).toMatchObject({ status: "CONFLICT", code: "ALREADY_CLAIMED" });
+
+    const winner = won[0] as Extract<typeof a, { status: "CLAIMED" }>;
+    expect(winner.reservedBlankets).toBe(runQty);
+
+    // Same claimId replays idempotently
+    const replay = await store.claimRun({
+      runId: run.runId,
+      claimId: winner.claimId,
+      expectedPlanVersion: committed.planVersion,
+    });
+    expect(replay).toMatchObject({ status: "CLAIMED", idempotentReplay: true });
+
+    // Replan while claimed preserves feasibility and claimed stop status
+    const replanned = await replan(store, planDispatch, CFG);
+    const snapReplan = await store.readSnapshot();
+    assertFeasible(snapReplan, replanned.committed, CFG);
+    const depotAfterClaim = snapReplan.depots.find((d) => d.depotId === run.depotId)!;
+    expect(depotAfterClaim.availableBlankets).toBe(depot0.availableBlankets - runQty);
+    expect(depotAfterClaim.reservedBlankets).toBe(depot0.reservedBlankets + runQty);
+
+    // Mark first claimed stop DONE -> consumes reservedBlankets and onHandBlankets
+    const stop0 = run.stops[0]!;
+    await store.applyEvent(ev("done_claimed_1", "STOP_DONE", { stopId: stop0.stopId }));
+    const snapDone = await store.readSnapshot();
+    const depotDone = snapDone.depots.find((d) => d.depotId === run.depotId)!;
+    expect(depotDone.reservedBlankets).toBe(runQty - stop0.blanketsToDeliver);
+    expect(depotDone.onHandBlankets).toBe(depot0.onHandBlankets - stop0.blanketsToDeliver);
+    expect(depotDone.availableBlankets).toBe(depot0.availableBlankets - runQty);
+
+    // Team goes UNAVAILABLE -> releases remaining reserved blankets back to available
+    await store.applyEvent(ev("unavail_claimed_1", "VOLUNTEER_UNAVAILABLE", { teamId: run.teamId }));
+    const snapRel = await store.readSnapshot();
+    const depotRel = snapRel.depots.find((d) => d.depotId === run.depotId)!;
+    expect(depotRel.reservedBlankets).toBe(0);
+    expect(depotRel.availableBlankets).toBe(depotRel.onHandBlankets);
+  });
+
+  it("rejects claimRun with INSUFFICIENT_STOCK when depot stock drops below run need", async () => {
+    const store = fresh();
+    const { committed } = await replan(store, planDispatch, CFG);
+    const run = committed.runs.find((r) => r.stops.length > 0)!;
+    await store.applyEvent(
+      ev("drop_stock", "STOCK_CHANGED", { depotId: run.depotId, availableBlankets: 1 }),
+    );
+    const res = await store.claimRun({
+      runId: run.runId,
+      claimId: "c_low_stock",
+      expectedPlanVersion: committed.planVersion,
+    });
+    expect(res).toMatchObject({ status: "CONFLICT", code: "INSUFFICIENT_STOCK" });
   });
 });

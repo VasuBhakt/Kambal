@@ -6,6 +6,8 @@ import { applyEventToSnapshot } from "../events/apply.js";
 import type {
   AddDepotInput,
   AddTeamInput,
+  ClaimRunInput,
+  ClaimRunResult,
   CommitResult,
   LogEntry,
   OperationStore,
@@ -20,6 +22,11 @@ export class InMemoryOperationStore implements OperationStore {
   private readonly plans = new Map<number, PlanCandidate>();
   private readonly reports: Report[] = [];
   private readonly submissionKeys = new Map<string, { reportId: string; needId: string }>();
+  private readonly claims = new Map<
+    string,
+    { runId: string; reservedBlankets: number; newStateRevision: number }
+  >();
+  private readonly runReservations = new Set<string>();
   private readonly log: LogEntry[] = [];
   private seq = 0;
 
@@ -219,6 +226,107 @@ export class InMemoryOperationStore implements OperationStore {
     this.state.stateRevision += 1;
     await this.appendLog("EVENT_APPLIED", `TEAM_ADDED ${input.name.trim()}`);
     return { teamId, newStateRevision: this.state.stateRevision };
+  }
+
+  async claimRun(input: ClaimRunInput): Promise<ClaimRunResult> {
+    const prior = this.claims.get(input.claimId);
+    if (prior) {
+      await this.appendLog(
+        "EVENT_DUPLICATE",
+        `CLAIM ${input.claimId} already claimed run ${prior.runId} (${prior.reservedBlankets} blankets)`,
+      );
+      return {
+        status: "CLAIMED",
+        runId: prior.runId,
+        claimId: input.claimId,
+        reservedBlankets: prior.reservedBlankets,
+        newStateRevision: prior.newStateRevision,
+        idempotentReplay: true,
+      };
+    }
+
+    if (
+      !this.state.previousPlan ||
+      this.state.currentPlanVersion !== input.expectedPlanVersion
+    ) {
+      return {
+        status: "CONFLICT",
+        code: "STALE_PLAN",
+        message: `Plan v${this.state.currentPlanVersion} is active; expected v${input.expectedPlanVersion}.`,
+      };
+    }
+
+    const run = this.state.previousPlan.runs.find((r) => r.runId === input.runId);
+    if (!run) {
+      return {
+        status: "CONFLICT",
+        code: "RUN_NOT_FOUND",
+        message: `Run ${input.runId} not found in plan v${input.expectedPlanVersion}.`,
+      };
+    }
+
+    const team = this.state.teams.find((t) => t.teamId === run.teamId);
+    if (!team || team.status === "UNAVAILABLE") {
+      return {
+        status: "CONFLICT",
+        code: "TEAM_UNAVAILABLE",
+        message: `Team ${run.teamId} is unavailable.`,
+      };
+    }
+
+    const reservationKey = `${run.runId}#v${input.expectedPlanVersion}`;
+    const openStops = run.stops.filter((s) => s.status === "OPEN");
+    if (
+      run.claimStatus === "CLAIMED" ||
+      this.runReservations.has(reservationKey) ||
+      (openStops.length === 0 && run.stops.some((s) => s.status === "CLAIMED"))
+    ) {
+      return {
+        status: "CONFLICT",
+        code: "ALREADY_CLAIMED",
+        message: `Run ${input.runId} has already been claimed on plan v${input.expectedPlanVersion}.`,
+      };
+    }
+
+    const qty = openStops.reduce((sum, s) => sum + s.blanketsToDeliver, 0);
+    const depot = this.state.depots.find((d) => d.depotId === run.depotId);
+    if (!depot || depot.availableBlankets < qty) {
+      return {
+        status: "CONFLICT",
+        code: "INSUFFICIENT_STOCK",
+        message: `Depot ${run.depotId} has ${depot?.availableBlankets ?? 0} available blanket(s); run requires ${qty}.`,
+      };
+    }
+
+    depot.availableBlankets -= qty;
+    depot.reservedBlankets += qty;
+    for (const stop of run.stops) {
+      if (stop.status === "OPEN") stop.status = "CLAIMED";
+    }
+    run.claimStatus = "CLAIMED";
+    run.claimId = input.claimId;
+    this.state.stateRevision += 1;
+
+    this.claims.set(input.claimId, {
+      runId: run.runId,
+      reservedBlankets: qty,
+      newStateRevision: this.state.stateRevision,
+    });
+    this.runReservations.add(reservationKey);
+
+    await this.appendLog(
+      "EVENT_APPLIED",
+      `RUN_CLAIMED ${run.runId} (${qty} blankets reserved at ${depot.depotId}) -> state revision ${this.state.stateRevision}`,
+    );
+
+    return {
+      status: "CLAIMED",
+      runId: run.runId,
+      claimId: input.claimId,
+      reservedBlankets: qty,
+      newStateRevision: this.state.stateRevision,
+      idempotentReplay: false,
+    };
   }
 
   async appendLog(type: LogEntry["type"], message: string): Promise<void> {

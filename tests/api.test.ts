@@ -283,4 +283,108 @@ describe("API router (board, simulation, events, reports, review, volunteer run)
     expect(board.needs[0]!.label).toBe("Kashmere Gate ISBT");
     expect(board.plan.runs.some((r) => r.stops.length === 1)).toBe(true);
   });
+
+  it("reserves stock atomically on POST /runs/{runId}/claim and rejects conflicts with 409", async () => {
+    const { resolve } = createTestHarness();
+    const initial = await routeApiRequest(
+      { method: "POST", path: `/operations/${OPERATION_ID}/plans`, rawBody: "{}" },
+      resolve,
+    );
+    expect(initial.statusCode).toBe(200);
+    const board0 = (
+      initial.body as {
+        board: {
+          plan: {
+            planVersion: number;
+            runs: Array<{ runId: string; depotId: string; stops: Array<{ blanketsToDeliver: number }> }>;
+          };
+          depots: Array<{ depotId: string; availableBlankets: number; reservedBlankets: number }>;
+        };
+      }
+    ).board;
+    const planVer = board0.plan.planVersion;
+    const run = board0.plan.runs.find((r) => r.stops.length > 0)!;
+    const runQty = run.stops.reduce((a, s) => a + s.blanketsToDeliver, 0);
+    const depotBefore = board0.depots.find((d) => d.depotId === run.depotId)!;
+
+    // Invalid claim rejected with 400
+    const bad = await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${OPERATION_ID}/runs/${run.runId}/claim`,
+        rawBody: JSON.stringify({ claimId: "", expectedPlanVersion: planVer }),
+      },
+      resolve,
+    );
+    expect(bad.statusCode).toBe(400);
+
+    // Stale plan rejected with 409 retryable=true
+    const stale = await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${OPERATION_ID}/runs/${run.runId}/claim`,
+        rawBody: JSON.stringify({ claimId: "claim_stale", expectedPlanVersion: planVer + 9 }),
+      },
+      resolve,
+    );
+    expect(stale.statusCode).toBe(409);
+    expect((stale.body as { error: { code: string; retryable: boolean } }).error).toMatchObject({
+      code: "STALE_PLAN",
+      retryable: true,
+    });
+
+    // Valid claim reserves stock atomically
+    const ok = await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${OPERATION_ID}/runs/${run.runId}/claim`,
+        rawBody: JSON.stringify({ claimId: "claim_ok_1", expectedPlanVersion: planVer }),
+      },
+      resolve,
+    );
+    expect(ok.statusCode).toBe(200);
+    const okBody = ok.body as {
+      result: { status: string; reservedBlankets: number; idempotentReplay: boolean };
+      board: {
+        depots: Array<{ depotId: string; availableBlankets: number; reservedBlankets: number }>;
+        plan: { runs: Array<{ runId: string; claimStatus?: string; stops: Array<{ status: string }> }> };
+      };
+    };
+    expect(okBody.result.reservedBlankets).toBe(runQty);
+    expect(okBody.result.idempotentReplay).toBe(false);
+
+    const depotAfter = okBody.board.depots.find((d) => d.depotId === run.depotId)!;
+    expect(depotAfter.availableBlankets).toBe(depotBefore.availableBlankets - runQty);
+    expect(depotAfter.reservedBlankets).toBe(depotBefore.reservedBlankets + runQty);
+    const claimedRun = okBody.board.plan.runs.find((r) => r.runId === run.runId)!;
+    expect(claimedRun.claimStatus).toBe("CLAIMED");
+    expect(claimedRun.stops.every((s) => s.status === "CLAIMED")).toBe(true);
+
+    // Same claimId replays idempotently
+    const replay = await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${OPERATION_ID}/runs/${run.runId}/claim`,
+        rawBody: JSON.stringify({ claimId: "claim_ok_1", expectedPlanVersion: planVer }),
+      },
+      resolve,
+    );
+    expect(replay.statusCode).toBe(200);
+    expect((replay.body as { result: { idempotentReplay: boolean } }).result.idempotentReplay).toBe(true);
+
+    // Competing claimId fails with 409 ALREADY_CLAIMED
+    const compete = await routeApiRequest(
+      {
+        method: "POST",
+        path: `/operations/${OPERATION_ID}/runs/${run.runId}/claim`,
+        rawBody: JSON.stringify({ claimId: "claim_compete_2", expectedPlanVersion: planVer }),
+      },
+      resolve,
+    );
+    expect(compete.statusCode).toBe(409);
+    expect((compete.body as { error: { code: string; retryable: boolean } }).error).toMatchObject({
+      code: "ALREADY_CLAIMED",
+      retryable: false,
+    });
+  });
 });

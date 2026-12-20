@@ -31,6 +31,8 @@ import type { DomainEvent, EventApplyResult } from "../events/contracts.js";
 import type {
   AddDepotInput,
   AddTeamInput,
+  ClaimRunInput,
+  ClaimRunResult,
   CommitResult,
   LogEntry,
   OperationStore,
@@ -74,6 +76,17 @@ interface EventItem {
   stateRevision: number;
   reason?: string;
   appliedAt: string;
+}
+
+interface ClaimItem {
+  PK: string;
+  SK: string;
+  claimId: string;
+  runId: string;
+  expectedPlanVersion: number;
+  reservedBlankets: number;
+  stateRevision: number;
+  claimedAt: string;
 }
 
 function getCancellationReasons(err: unknown): CancellationReason[] | undefined {
@@ -453,9 +466,29 @@ export class DynamoOperationStore implements OperationStore {
         },
       };
 
+      let releasedClaimedRun = false;
+      let releasedOldDepotId: string | undefined;
+      if (
+        event.type === "VOLUNTEER_UNAVAILABLE" &&
+        snap.previousPlan &&
+        draft.previousPlan
+      ) {
+        const targetTeamId = String(event.payload["teamId"]);
+        const oldRun = snap.previousPlan.runs.find((r) => r.teamId === targetTeamId);
+        const newRun = draft.previousPlan.runs.find((r) => r.teamId === targetTeamId);
+        if (
+          oldRun &&
+          newRun &&
+          (oldRun.claimStatus === "CLAIMED" || oldRun.stops.some((s) => s.status === "CLAIMED"))
+        ) {
+          releasedClaimedRun = true;
+          releasedOldDepotId = oldRun.depotId;
+        }
+      }
+
       // Ordinary mutations increment stateRevision UNCONDITIONALLY (ADD), never with expected-revision.
       const metaUpdate =
-        event.type === "STOP_DONE"
+        event.type === "STOP_DONE" || releasedClaimedRun
           ? {
               Update: {
                 TableName: this.tableName,
@@ -490,6 +523,31 @@ export class DynamoOperationStore implements OperationStore {
             ExpressionAttributeValues: { ":st": nextStatus },
           },
         });
+        if (releasedClaimedRun && draft.previousPlan) {
+          domainUpdates.push({
+            Update: {
+              TableName: this.tableName,
+              Key: { PK: pk(this.operationId), SK: planSk(snap.currentPlanVersion) },
+              UpdateExpression: "SET runs = :runs",
+              ExpressionAttributeValues: { ":runs": draft.previousPlan.runs },
+            },
+          });
+          const releasedDepot = draft.depots.find((d) => d.depotId === releasedOldDepotId);
+          if (releasedDepot) {
+            domainUpdates.push({
+              Update: {
+                TableName: this.tableName,
+                Key: { PK: pk(this.operationId), SK: `DEPOT#${releasedDepot.depotId}` },
+                UpdateExpression:
+                  "SET availableBlankets = :avail, reservedBlankets = :res",
+                ExpressionAttributeValues: {
+                  ":avail": releasedDepot.availableBlankets,
+                  ":res": releasedDepot.reservedBlankets,
+                },
+              },
+            });
+          }
+        }
       } else if (event.type === "STOCK_CHANGED") {
         const depotId = String(event.payload["depotId"]);
         const qty = Number(event.payload["availableBlankets"]);
@@ -541,8 +599,13 @@ export class DynamoOperationStore implements OperationStore {
             Update: {
               TableName: this.tableName,
               Key: { PK: pk(this.operationId), SK: `DEPOT#${updatedDepot.depotId}` },
-              UpdateExpression: "SET availableBlankets = :avail",
-              ExpressionAttributeValues: { ":avail": updatedDepot.availableBlankets },
+              UpdateExpression:
+                "SET onHandBlankets = :onHand, reservedBlankets = :res, availableBlankets = :avail",
+              ExpressionAttributeValues: {
+                ":onHand": updatedDepot.onHandBlankets,
+                ":res": updatedDepot.reservedBlankets,
+                ":avail": updatedDepot.availableBlankets,
+              },
             },
           });
         }
@@ -573,9 +636,10 @@ export class DynamoOperationStore implements OperationStore {
             return { status: "ALREADY_APPLIED", priorStateRevision: dup?.stateRevision };
           }
           const hasTxConflict = reasons.some((r) => r.Code === "TransactionConflict");
-          const planMovedUnderStopDone =
-            event.type === "STOP_DONE" && reasons[1]?.Code === "ConditionalCheckFailed";
-          if ((hasTxConflict || planMovedUnderStopDone) && attempt < MAX_TX_CONFLICT_RETRIES) {
+          const planMovedUnderMutation =
+            (event.type === "STOP_DONE" || releasedClaimedRun) &&
+            reasons[1]?.Code === "ConditionalCheckFailed";
+          if ((hasTxConflict || planMovedUnderMutation) && attempt < MAX_TX_CONFLICT_RETRIES) {
             await sleep(backoffMs(attempt));
             continue;
           }
@@ -1067,6 +1131,243 @@ export class DynamoOperationStore implements OperationStore {
       }
     }
     throw new Error(`ADD_TEAM_CONFLICTS_EXHAUSTED for ${teamId}`);
+  }
+
+  private async readClaim(claimId: string): Promise<ClaimItem | undefined> {
+    const res = await this.doc.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: pk(this.operationId), SK: `CLAIM#${claimId}` },
+        ConsistentRead: true,
+      }),
+    );
+    return res.Item as ClaimItem | undefined;
+  }
+
+  async claimRun(input: ClaimRunInput): Promise<ClaimRunResult> {
+    const prior = await this.readClaim(input.claimId);
+    if (prior) {
+      await this.appendLog(
+        "EVENT_DUPLICATE",
+        `CLAIM ${input.claimId} already claimed run ${prior.runId} (${prior.reservedBlankets} blankets)`,
+      );
+      return {
+        status: "CLAIMED",
+        runId: prior.runId,
+        claimId: input.claimId,
+        reservedBlankets: prior.reservedBlankets,
+        newStateRevision: prior.stateRevision,
+        idempotentReplay: true,
+      };
+    }
+
+    for (let attempt = 1; attempt <= MAX_TX_CONFLICT_RETRIES; attempt++) {
+      const snap = await this.readSnapshot();
+      if (!snap.previousPlan || snap.currentPlanVersion !== input.expectedPlanVersion) {
+        return {
+          status: "CONFLICT",
+          code: "STALE_PLAN",
+          message: `Plan v${snap.currentPlanVersion} is active; expected v${input.expectedPlanVersion}.`,
+        };
+      }
+
+      const runIndex = snap.previousPlan.runs.findIndex((r) => r.runId === input.runId);
+      if (runIndex < 0) {
+        return {
+          status: "CONFLICT",
+          code: "RUN_NOT_FOUND",
+          message: `Run ${input.runId} not found in plan v${input.expectedPlanVersion}.`,
+        };
+      }
+
+      const run = snap.previousPlan.runs[runIndex]!;
+      const team = snap.teams.find((t) => t.teamId === run.teamId);
+      if (!team || team.status === "UNAVAILABLE") {
+        return {
+          status: "CONFLICT",
+          code: "TEAM_UNAVAILABLE",
+          message: `Team ${run.teamId} is unavailable.`,
+        };
+      }
+
+      const openStops = run.stops.filter((s) => s.status === "OPEN");
+      if (
+        run.claimStatus === "CLAIMED" ||
+        (openStops.length === 0 && run.stops.some((s) => s.status === "CLAIMED"))
+      ) {
+        return {
+          status: "CONFLICT",
+          code: "ALREADY_CLAIMED",
+          message: `Run ${input.runId} has already been claimed on plan v${input.expectedPlanVersion}.`,
+        };
+      }
+
+      const qty = openStops.reduce((sum, s) => sum + s.blanketsToDeliver, 0);
+      const depot = snap.depots.find((d) => d.depotId === run.depotId);
+      if (!depot || depot.availableBlankets < qty) {
+        return {
+          status: "CONFLICT",
+          code: "INSUFFICIENT_STOCK",
+          message: `Depot ${run.depotId} has ${depot?.availableBlankets ?? 0} available blanket(s); run requires ${qty}.`,
+        };
+      }
+
+      const updatedRuns = structuredClone(snap.previousPlan.runs);
+      const nextRun = updatedRuns[runIndex]!;
+      for (const s of nextRun.stops) {
+        if (s.status === "OPEN") s.status = "CLAIMED";
+      }
+      nextRun.claimStatus = "CLAIMED";
+      nextRun.claimId = input.claimId;
+      const nextRevision = snap.stateRevision + 1;
+
+      try {
+        await this.doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              // Index 0: Claim idempotency marker
+              {
+                Put: {
+                  TableName: this.tableName,
+                  Item: {
+                    PK: pk(this.operationId),
+                    SK: `CLAIM#${input.claimId}`,
+                    claimId: input.claimId,
+                    runId: input.runId,
+                    expectedPlanVersion: input.expectedPlanVersion,
+                    reservedBlankets: qty,
+                    stateRevision: nextRevision,
+                    claimedAt: new Date().toISOString(),
+                  } satisfies ClaimItem,
+                  ConditionExpression: "attribute_not_exists(PK)",
+                },
+              },
+              // Index 1: Unique reservation marker for (runId, planVersion)
+              {
+                Put: {
+                  TableName: this.tableName,
+                  Item: {
+                    PK: pk(this.operationId),
+                    SK: `RESERVATION#${input.runId}#v${input.expectedPlanVersion}`,
+                    runId: input.runId,
+                    planVersion: input.expectedPlanVersion,
+                    claimId: input.claimId,
+                    depotId: depot.depotId,
+                    reservedBlankets: qty,
+                  },
+                  ConditionExpression: "attribute_not_exists(PK)",
+                },
+              },
+              // Index 2: Conditional depot stock reservation
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: { PK: pk(this.operationId), SK: `DEPOT#${depot.depotId}` },
+                  ConditionExpression: "availableBlankets >= :qty",
+                  UpdateExpression:
+                    "SET availableBlankets = availableBlankets - :qty, reservedBlankets = reservedBlankets + :qty",
+                  ExpressionAttributeValues: { ":qty": qty },
+                },
+              },
+              // Index 3: Transition run stops to CLAIMED on the active plan
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: { PK: pk(this.operationId), SK: planSk(input.expectedPlanVersion) },
+                  UpdateExpression: "SET runs = :runs",
+                  ExpressionAttributeValues: { ":runs": updatedRuns },
+                },
+              },
+              // Index 4: Optimistic concurrency guard on META plan version & state revision
+              {
+                Update: {
+                  TableName: this.tableName,
+                  Key: { PK: pk(this.operationId), SK: "META" },
+                  ConditionExpression: "currentPlanVersion = :expVer AND stateRevision = :expRev",
+                  UpdateExpression: "ADD stateRevision :one",
+                  ExpressionAttributeValues: {
+                    ":expVer": input.expectedPlanVersion,
+                    ":expRev": snap.stateRevision,
+                    ":one": 1,
+                  },
+                },
+              },
+            ],
+          }),
+        );
+
+        await this.appendLog(
+          "EVENT_APPLIED",
+          `RUN_CLAIMED ${input.runId} (${qty} blankets reserved at ${depot.depotId}) -> state revision ${nextRevision}`,
+        );
+        return {
+          status: "CLAIMED",
+          runId: input.runId,
+          claimId: input.claimId,
+          reservedBlankets: qty,
+          newStateRevision: nextRevision,
+          idempotentReplay: false,
+        };
+      } catch (err) {
+        const reasons = getCancellationReasons(err);
+        if (reasons) {
+          if (reasons[0]?.Code === "ConditionalCheckFailed") {
+            const dup = await this.readClaim(input.claimId);
+            if (dup) {
+              await this.appendLog(
+                "EVENT_DUPLICATE",
+                `CLAIM ${input.claimId} already claimed run ${dup.runId} (${dup.reservedBlankets} blankets)`,
+              );
+              return {
+                status: "CLAIMED",
+                runId: dup.runId,
+                claimId: input.claimId,
+                reservedBlankets: dup.reservedBlankets,
+                newStateRevision: dup.stateRevision,
+                idempotentReplay: true,
+              };
+            }
+          }
+          if (reasons[1]?.Code === "ConditionalCheckFailed") {
+            return {
+              status: "CONFLICT",
+              code: "ALREADY_CLAIMED",
+              message: `Run ${input.runId} has already been claimed on plan v${input.expectedPlanVersion}.`,
+            };
+          }
+          if (reasons[2]?.Code === "ConditionalCheckFailed") {
+            return {
+              status: "CONFLICT",
+              code: "INSUFFICIENT_STOCK",
+              message: `Depot ${depot.depotId} has insufficient available stock for run ${input.runId} (needs ${qty}).`,
+            };
+          }
+          if (reasons[4]?.Code === "ConditionalCheckFailed") {
+            const metaNow = await this.readMeta();
+            if (metaNow.currentPlanVersion !== input.expectedPlanVersion) {
+              return {
+                status: "CONFLICT",
+                code: "STALE_PLAN",
+                message: `Plan v${metaNow.currentPlanVersion} is active; expected v${input.expectedPlanVersion}.`,
+              };
+            }
+            if (attempt < MAX_TX_CONFLICT_RETRIES) {
+              await sleep(backoffMs(attempt));
+              continue;
+            }
+          }
+          if (
+            reasons.some((r) => r.Code === "TransactionConflict") &&
+            attempt < MAX_TX_CONFLICT_RETRIES
+          ) {
+            await sleep(backoffMs(attempt));
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
+    throw new Error(`CLAIM_RUN_CONFLICTS_EXHAUSTED for ${input.runId}`);
   }
 }
 

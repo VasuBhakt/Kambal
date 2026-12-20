@@ -56,6 +56,27 @@ export interface AddTeamInput {
   shiftEndsAt: string;
 }
 
+export interface ClaimRunInput {
+  runId: string;
+  claimId: string;
+  expectedPlanVersion: number;
+}
+
+export type ClaimRunResult =
+  | {
+      status: "CLAIMED";
+      runId: string;
+      claimId: string;
+      reservedBlankets: number;
+      newStateRevision: number;
+      idempotentReplay: boolean;
+    }
+  | {
+      status: "CONFLICT";
+      code: "STALE_PLAN" | "ALREADY_CLAIMED" | "INSUFFICIENT_STOCK" | "RUN_NOT_FOUND" | "TEAM_UNAVAILABLE";
+      message: string;
+    };
+
 export interface LogEntry {
   seq: number;
   type:
@@ -93,4 +114,5 @@ export interface OperationStore {
   ): Promise<ReviewNeedResult>;
   addDepot?(input: AddDepotInput): Promise<{ depotId: string; newStateRevision: number }>;
   addTeam?(input: AddTeamInput): Promise<{ teamId: string; newStateRevision: number }>;
+  claimRun?(input: ClaimRunInput): Promise<ClaimRunResult>;
 }

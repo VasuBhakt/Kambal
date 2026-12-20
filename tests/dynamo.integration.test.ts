@@ -176,5 +176,75 @@ describe.runIf(requireDynamo)(
         }),
       ).rejects.toBeInstanceOf(StalePlanRetriesExhausted);
     });
+
+    it("enforces atomic run-level stock reservation across competing concurrent claims", async () => {
+      const { store, opId } = await freshStore("claim_race");
+      const planned = await replan(store, planDispatch, CFG);
+      const run = planned.committed.runs.find((r) => r.stops.length > 0)!;
+      const runQty = run.stops.reduce((a, s) => a + s.blanketsToDeliver, 0);
+      const snapBefore = await store.readSnapshot();
+      const depotBefore = snapBefore.depots.find((d) => d.depotId === run.depotId)!;
+
+      // Two workers race to claim the exact same run simultaneously
+      const [r1, r2] = await Promise.all([
+        store.claimRun({
+          runId: run.runId,
+          claimId: `claim_race_a_${Date.now()}`,
+          expectedPlanVersion: planned.committed.planVersion,
+        }),
+        store.claimRun({
+          runId: run.runId,
+          claimId: `claim_race_b_${Date.now()}`,
+          expectedPlanVersion: planned.committed.planVersion,
+        }),
+      ]);
+
+      const winners = [r1, r2].filter((r) => r.status === "CLAIMED");
+      const losers = [r1, r2].filter((r) => r.status === "CONFLICT");
+      expect(winners).toHaveLength(1);
+      expect(losers).toHaveLength(1);
+      expect(losers[0]).toMatchObject({ status: "CONFLICT", code: "ALREADY_CLAIMED" });
+
+      const winner = winners[0] as Extract<typeof r1, { status: "CLAIMED" }>;
+      expect(winner.reservedBlankets).toBe(runQty);
+
+      // Replay with the winning claimId is idempotent
+      const replay = await store.claimRun({
+        runId: run.runId,
+        claimId: winner.claimId,
+        expectedPlanVersion: planned.committed.planVersion,
+      });
+      expect(replay).toMatchObject({
+        status: "CLAIMED",
+        idempotentReplay: true,
+        reservedBlankets: runQty,
+      });
+
+      // Verify DynamoDB depot balances & persisted run state
+      const snapAfter = await store.readSnapshot();
+      const depotAfter = snapAfter.depots.find((d) => d.depotId === run.depotId)!;
+      expect(depotAfter.availableBlankets).toBe(depotBefore.availableBlankets - runQty);
+      expect(depotAfter.reservedBlankets).toBe(depotBefore.reservedBlankets + runQty);
+
+      // Mark one claimed stop DONE -> decrements reserved & onHand without changing available
+      const firstStop = run.stops[0]!;
+      await store.applyEvent(
+        ev(`evt_done_claimed_${Date.now()}`, "STOP_DONE", { stopId: firstStop.stopId }, opId),
+      );
+      const snapDone = await store.readSnapshot();
+      const depotDone = snapDone.depots.find((d) => d.depotId === run.depotId)!;
+      expect(depotDone.reservedBlankets).toBe(runQty - firstStop.blanketsToDeliver);
+      expect(depotDone.onHandBlankets).toBe(depotBefore.onHandBlankets - firstStop.blanketsToDeliver);
+      expect(depotDone.availableBlankets).toBe(depotBefore.availableBlankets - runQty);
+
+      // If team goes unavailable, any remaining CLAIMED stock is returned to availableBlankets
+      await store.applyEvent(
+        ev(`evt_unavail_claimed_${Date.now()}`, "VOLUNTEER_UNAVAILABLE", { teamId: run.teamId }, opId),
+      );
+      const snapUnavail = await store.readSnapshot();
+      const depotUnavail = snapUnavail.depots.find((d) => d.depotId === run.depotId)!;
+      expect(depotUnavail.reservedBlankets).toBe(0);
+      expect(depotUnavail.availableBlankets).toBe(depotUnavail.onHandBlankets);
+    });
   },
 );

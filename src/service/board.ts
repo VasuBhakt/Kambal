@@ -675,5 +675,54 @@ export async function routeApiRequest(
     };
   }
 
+  // POST /operations/{opId}/runs/{runId}/claim
+  if (method === "POST" && sub.length === 3 && sub[0] === "runs" && sub[2] === "claim") {
+    const handle = await resolveStore(operationId, {
+      allowAutoSeed: operationId === OPERATION_ID,
+    });
+    if (!handle) return apiError(404, "OPERATION_NOT_FOUND", `Operation ${operationId} not found.`);
+    if (!handle.store.claimRun) {
+      return apiError(501, "NOT_IMPLEMENTED", "Run claim reservation not supported by store.");
+    }
+
+    const runId = decodeURIComponent(sub[1]!);
+    const claimId = typeof body.claimId === "string" ? body.claimId.trim() : "";
+    const expectedPlanVersion = Number(body.expectedPlanVersion);
+    if (!claimId || !Number.isInteger(expectedPlanVersion) || expectedPlanVersion < 1) {
+      return apiError(
+        400,
+        "INVALID_CLAIM",
+        "Claim requires non-empty claimId and positive integer expectedPlanVersion.",
+      );
+    }
+
+    const result = await handle.store.claimRun({
+      runId,
+      claimId,
+      expectedPlanVersion,
+    });
+
+    if (result.status === "CONFLICT") {
+      return {
+        statusCode: 409,
+        body: {
+          error: {
+            code: result.code,
+            message: result.message,
+            retryable: result.code === "STALE_PLAN",
+          },
+        },
+      };
+    }
+
+    return {
+      statusCode: 200,
+      body: {
+        result,
+        board: await buildBoard(handle.store),
+      },
+    };
+  }
+
   return apiError(404, "NOT_FOUND", `Route ${method} ${path} not found.`);
 }
