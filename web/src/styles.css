@@ -239,18 +239,15 @@ body {
   width: 44px;
   height: 44px;
   border-radius: 13px;
-  background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
-  color: var(--accent-ink);
+  background: transparent;
   display: grid;
   place-items: center;
-  font-weight: 700;
-  font-size: 20px;
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--accent) 38%, transparent);
-  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  flex-shrink: 0;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .brand:hover .lantern-badge {
-  transform: rotate(-4deg) scale(1.04);
+  transform: rotate(-4deg) scale(1.05);
 }
 
 .brand-title {
@@ -987,5 +984,178 @@ body {
   display: flex;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* Landing Page */
+.landing-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.landing-hero {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 24px;
+  padding: 40px 36px;
+  background:
+    radial-gradient(46rem 24rem at 92% 0%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 60%),
+    radial-gradient(38rem 22rem at 0% 100%, color-mix(in srgb, var(--accent-2) 12%, transparent), transparent 62%),
+    var(--surface);
+  box-shadow: var(--shadow);
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(260px, 0.85fr);
+  gap: 32px;
+  align-items: center;
+}
+
+@media (max-width: 860px) {
+  .landing-hero {
+    grid-template-columns: 1fr;
+    padding: 28px 22px;
+  }
+}
+
+.landing-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+
+.landing-logo-halo {
+  display: inline-grid;
+  place-items: center;
+  padding: 6px;
+  border-radius: 24px;
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 24%, transparent), transparent 72%);
+  filter: drop-shadow(0 12px 28px color-mix(in srgb, var(--accent) 32%, transparent));
+}
+
+.landing-wordmark {
+  font-size: clamp(30px, 3.6vw, 42px);
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+
+.landing-headline {
+  margin: 0 0 14px;
+  font-size: clamp(28px, 3.4vw, 44px);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+}
+
+.landing-headline em {
+  font-family: var(--font-serif);
+  font-weight: 500;
+  font-style: italic;
+  color: var(--accent);
+}
+
+.landing-lead {
+  margin: 0 0 24px;
+  max-width: 56ch;
+  font-size: 16px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.landing-cta-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.btn-hero {
+  padding: 12px 20px;
+  font-size: 15px;
+  border-radius: 12px;
+}
+
+.landing-diy-card {
+  background: color-mix(in srgb, var(--ground) 72%, var(--surface));
+  border: 1px solid var(--line-strong);
+  border-radius: 18px;
+  padding: 20px;
+}
+
+.landing-checklist {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.landing-checklist li {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  font-size: 13.5px;
+  color: var(--ink-2);
+  line-height: 1.4;
+}
+
+.landing-step-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 12px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.landing-pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 860px) {
+  .landing-pillars {
+    grid-template-columns: 1fr;
+  }
+}
+
+.pillar-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 20px;
+  box-shadow: var(--shadow);
+}
+
+.pillar-card h3 {
+  margin: 8px 0 6px;
+  font-size: 16px;
+  letter-spacing: -0.01em;
+}
+
+.pillar-card p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.landing-demo-footer {
+  border: 1px dashed var(--line-strong);
+  border-radius: 16px;
+  padding: 18px 22px;
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
   flex-wrap: wrap;
 }

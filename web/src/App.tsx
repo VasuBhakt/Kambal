@@ -21,7 +21,7 @@ import type {
   SimulateResponse,
 } from "./types";
 
-type Tab = "dispatch" | "crew" | "report" | "setup" | "journal";
+type Tab = "home" | "dispatch" | "crew" | "report" | "setup" | "journal";
 type Theme = "light" | "dark";
 
 const ALL_TAGS: ReportTag[] = [
@@ -122,6 +122,63 @@ function SnowfallOverlay() {
   );
 }
 
+function KambalLogo({ size = 44 }: { size?: number }) {
+  const uid = `kambal-grad-${size}`;
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 64 64"
+      fill="none"
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient id={uid} x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#38bdf8" />
+          <stop offset="55%" stopColor="#0284c7" />
+          <stop offset="100%" stopColor="#1e3a8a" />
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="60" height="60" rx="16" fill={`url(#${uid})`} />
+      <rect
+        x="3.2"
+        y="3.2"
+        width="57.6"
+        height="57.6"
+        rx="14.8"
+        stroke="rgba(224,242,254,0.45)"
+        strokeWidth="1.5"
+      />
+      {/* Crystalline 6-point snowflake */}
+      <g stroke="#e0f2fe" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M32 11v34" />
+        <path d="M17.3 19.5l29.4 17" />
+        <path d="M46.7 19.5l-29.4 17" />
+        {/* Delicate crystal tips */}
+        <path d="M28.2 14.5L32 18l3.8-3.5" />
+        <path d="M18.6 24.4l4.7-1.4-.9-4.8" />
+        <path d="M45.4 24.4l-4.7-1.4.9-4.8" />
+        <path d="M18.6 31.6l4.7 1.4-.9 4.8" />
+        <path d="M45.4 31.6l-4.7 1.4.9 4.8" />
+      </g>
+      <circle cx="32" cy="28" r="4.2" fill="#ffffff" />
+      {/* Protective folded blanket / outreach horizon */}
+      <path
+        d="M14 48.5c5.2-5.4 11.4-8.2 18-8.2s12.8 2.8 18 8.2"
+        stroke="#ffffff"
+        strokeWidth="3.4"
+        strokeLinecap="round"
+      />
+      <path
+        d="M19 52.8c4-3.6 8.3-5.4 13-5.4s9 1.8 13 5.4"
+        stroke="rgba(186,230,253,0.8)"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 function CoverageGauge({ covered, total }: { covered: number; total: number }) {
   const pct = total > 0 ? Math.round((covered / total) * 100) : 0;
   const r = 20;
@@ -172,7 +229,7 @@ export function App() {
       return "dark";
     }
   });
-  const [tab, setTab] = useState<Tab>("dispatch");
+  const [tab, setTab] = useState<Tab>("home");
   const [apiBase, setApiBase] = useState<string>(loadSavedApiBase);
   const [operationId, setOperationId] = useState<string>(loadSavedOperationId);
   const [operations, setOperations] = useState<OperationSummary[]>([]);
@@ -185,7 +242,6 @@ export function App() {
   const [selectedNeedId, setSelectedNeedId] = useState<string | null>(null);
   const [openMathId, setOpenMathId] = useState<string | null>(null);
   const [showTech, setShowTech] = useState(false);
-  const [toolsOpen, setToolsOpen] = useState(false);
 
   // Field Crew tab
   const [selectedTeam, setSelectedTeam] = useState("");
@@ -337,29 +393,27 @@ export function App() {
     }
   };
 
-  const handleSimulate = () => {
-    setToolsOpen(false);
-    return act(
+  const handleSimulate = () =>
+    act(
       "Sample disruption run complete on Kolkata night: Sealdah delivered, Crew 2 went off-shift mid-plan, stale draft blocked, and routes adapted.",
       async () => {
         const res = await api.simulate(apiBase, DEMO_OPERATION_ID);
         switchOperation(DEMO_OPERATION_ID);
         setSimResult(res);
         setBoard(res.board);
+        setTab("dispatch");
         await loadOperations();
       },
     );
-  };
 
-  const handleLoadSample = () => {
-    setToolsOpen(false);
-    return act("Loaded optional Sample Night (Kolkata) with initial routes.", async () => {
+  const handleLoadSample = () =>
+    act("Loaded optional Sample Night (Kolkata) with initial routes.", async () => {
       const res = await api.reset(apiBase, DEMO_OPERATION_ID, true);
       switchOperation(DEMO_OPERATION_ID);
       setBoard(res.board);
+      setTab("dispatch");
       await loadOperations();
     });
-  };
 
   const handleReplan = async () => {
     setBusy(true);
@@ -663,8 +717,10 @@ export function App() {
       <SnowfallOverlay />
       <header className="topbar">
         <div className="topbar-inner">
-          <button type="button" className="brand" onClick={() => setTab("dispatch")}>
-            <span className="lantern-badge">K</span>
+          <button type="button" className="brand" onClick={() => setTab("home")}>
+            <span className="lantern-badge">
+              <KambalLogo size={44} />
+            </span>
             <span>
               <span className="brand-title">Kambal</span>
               <span className="brand-sub">
@@ -676,6 +732,7 @@ export function App() {
           <nav className="nav-pills" aria-label="Workspace">
             {(
               [
+                ["home", "Home"],
                 ["dispatch", "Live Dispatch"],
                 ["crew", "Volunteer Run"],
                 ["report", "Report Sighting"],
@@ -695,29 +752,31 @@ export function App() {
           </nav>
 
           <div className="topbar-right">
-            <select
-              aria-label="Active operation"
-              className="op-select"
-              value={operationId}
-              onChange={(e) => {
-                if (e.target.value === "__NEW__") {
-                  setTab("setup");
-                } else {
-                  switchOperation(e.target.value);
-                }
-              }}
-            >
-              {operations.map((op) => (
-                <option key={op.operationId} value={op.operationId}>
-                  {op.city}: {op.operationName}
-                  {op.isDemo ? " (Sample)" : ""}
-                </option>
-              ))}
-              {!operations.some((o) => o.operationId === operationId) && (
-                <option value={operationId}>{board?.operationName ?? operationId}</option>
-              )}
-              <option value="__NEW__">+ New City Network...</option>
-            </select>
+            {tab !== "home" && operations.length > 0 && (
+              <select
+                aria-label="Active city network"
+                className="op-select"
+                value={operationId}
+                onChange={(e) => {
+                  if (e.target.value === "__NEW__") {
+                    setTab("setup");
+                  } else {
+                    switchOperation(e.target.value);
+                  }
+                }}
+              >
+                {operations.map((op) => (
+                  <option key={op.operationId} value={op.operationId}>
+                    {op.city}: {op.operationName}
+                    {op.isDemo ? " (Sample)" : ""}
+                  </option>
+                ))}
+                {!operations.some((o) => o.operationId === operationId) && (
+                  <option value={operationId}>{board?.operationName ?? "Active Shift"}</option>
+                )}
+                <option value="__NEW__">+ New City Network...</option>
+              </select>
+            )}
 
             <button
               type="button"
@@ -728,42 +787,6 @@ export function App() {
             >
               {theme === "dark" ? "☀" : "☾"}
             </button>
-
-            <button type="button" className="btn btn-sm" onClick={() => setToolsOpen((o) => !o)}>
-              Demo Options ▾
-            </button>
-
-            {toolsOpen && (
-              <div className="menu-popover">
-                <div className="menu-popover-title">Optional Sample Walkthrough</div>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-warm"
-                  disabled={busy}
-                  onClick={handleSimulate}
-                >
-                  Run Kolkata Disruption Demo
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={busy}
-                  onClick={handleLoadSample}
-                >
-                  Load / Reset Sample Night
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    setToolsOpen(false);
-                    setTab("setup");
-                  }}
-                >
-                  + Build Your Own City Network
-                </button>
-              </div>
-            )}
           </div>
         </div>
       </header>
@@ -785,6 +808,153 @@ export function App() {
           </div>
         )}
         {flash && !error && <div className="alert alert-good">{flash}</div>}
+
+        {/* LANDING PAGE (DIY NETWORK SETUP FIRST, DEMO LAST) */}
+        {tab === "home" && (
+          <div className="landing-wrap anim-in">
+            <section className="landing-hero">
+              <div>
+                <div className="landing-brand-row">
+                  <span className="landing-logo-halo">
+                    <KambalLogo size={78} />
+                  </span>
+                  <div>
+                    <div className="landing-wordmark">Kambal</div>
+                    <p className="eyebrow" style={{ marginTop: 4, marginBottom: 0 }}>
+                      <span className="beacon" /> Winter Night Outreach &amp; Relief Dispatch
+                    </p>
+                  </div>
+                </div>
+
+                <h1 className="landing-headline">
+                  Coordinate blanket outreach across <em>your city</em> tonight.
+                </h1>
+                <p className="landing-lead">
+                  Set up your local blanket depots and volunteer crews on a live street map, turn
+                  anonymous street sightings into fair routes, and keep stock and deliveries safe
+                  even when plans change mid-shift.
+                </p>
+
+                <div className="landing-cta-row">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-hero"
+                    onClick={() => setTab("setup")}
+                  >
+                    Plan Your City Network →
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-hero"
+                    onClick={() => setTab("dispatch")}
+                  >
+                    Open Live Dispatch Board
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-hero"
+                    onClick={() => setTab("report")}
+                  >
+                    + Log a Street Sighting
+                  </button>
+                </div>
+              </div>
+
+              <div className="landing-diy-card">
+                <p className="eyebrow" style={{ marginBottom: 4 }}>
+                  Ready For Your City
+                </p>
+                <strong style={{ fontSize: 16.5 }}>Start a Custom Night Shift in 3 Steps</strong>
+                <ul className="landing-checklist">
+                  <li>
+                    <span className="landing-step-num">1</span>
+                    <span>
+                      <strong>Search your city &amp; place depots:</strong> Pin real addresses or
+                      click the street map to set depot coordinates and blanket inventory.
+                    </span>
+                  </li>
+                  <li>
+                    <span className="landing-step-num">2</span>
+                    <span>
+                      <strong>Add volunteer crews:</strong> Assign each van or walking team a home
+                      depot, carrying capacity, and shift window.
+                    </span>
+                  </li>
+                  <li>
+                    <span className="landing-step-num">3</span>
+                    <span>
+                      <strong>Dispatch &amp; claim stock safely:</strong> Crews claim their run’s
+                      blankets atomically and mark stops Delivered or Not Found on the road.
+                    </span>
+                  </li>
+                </ul>
+              </div>
+            </section>
+
+            <section className="landing-pillars">
+              <article className="pillar-card">
+                <span className="tag tag-good">Real Geography</span>
+                <h3>Any City, Real Street Coordinates</h3>
+                <p>
+                  No locked demo presets. Search neighbourhoods in Delhi, Bengaluru, Lucknow,
+                  Mumbai, or anywhere else and watch routes cluster naturally around each depot.
+                </p>
+              </article>
+
+              <article className="pillar-card">
+                <span className="tag">Fair Triage</span>
+                <h3>Max Headcount, Never Double-Counted</h3>
+                <p>
+                  Multiple volunteers spotting the same corner are grouped within 50m using maximum
+                  headcount and vulnerability urgency—never summed by mistake.
+                </p>
+              </article>
+
+              <article className="pillar-card">
+                <span className="tag">Zero Double-Allocation</span>
+                <h3>Atomic Claims &amp; Live Re-Routing</h3>
+                <p>
+                  Two crews cannot claim the same depot blankets twice. If a volunteer goes off-shift
+                  or misses a group, reserved stock releases cleanly and remaining stops adapt.
+                </p>
+              </article>
+            </section>
+
+            <section className="landing-demo-footer">
+              <div>
+                <p className="eyebrow" style={{ marginBottom: 4 }}>
+                  Optional Sample Scenario
+                </p>
+                <strong style={{ fontSize: 15.5 }}>
+                  Want to see how a shift works before setting up your own city?
+                </strong>
+                <div style={{ fontSize: 13, color: "var(--muted)", marginTop: 3 }}>
+                  Loads a synthetic 10-zone Kolkata winter night with pre-seeded depots, crews, and
+                  disruption simulation.
+                </div>
+              </div>
+
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={handleLoadSample}
+                >
+                  Open Kolkata Sample Board
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-warm"
+                  disabled={busy}
+                  onClick={handleSimulate}
+                >
+                  Run Guided Disruption Walkthrough
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
 
         {/* TAB 1: LIVE DISPATCH */}
         {tab === "dispatch" && (
